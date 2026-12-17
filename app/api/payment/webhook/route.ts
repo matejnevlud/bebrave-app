@@ -1,148 +1,104 @@
-// Nexi Payment Webhook Handler
+// Stripe webhook: paid, failed and expired Checkout Sessions of card reservations.
 import { NextRequest, NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
 
-import { db } from "@/db";
-import { reservationsTable } from "@/db/schema";
-import { processPaymentResult } from "@/db/actions";
+import { confirmCardPayment, failCardPayment } from "@/db/actions";
+import { verifyStripeSignature } from "@/lib/services/stripe";
 
-export async function POST(request: NextRequest) {
-  try {
-    const body = await request.json();
-
-    // Log webhook data for debugging
-    console.log("Nexi webhook received:", body);
-
-    // Extract relevant data from webhook
-    const orderId = body.operation?.orderId || body.orderId;
-    const transactionId = body.operation?.operationId || body.transactionId;
-    const amount = body.operation?.operationAmount || body.amount;
-    const currency = body.operation?.operationCurrency || body.currency;
-    const status = body.operation?.operationResult || body.status;
-    const operation = body.operation;
-    const operationType = body.operation?.operationType;
-
-    if (!orderId) {
-      console.error("Missing orderId in webhook", {
-        bodyKeys: Object.keys(body),
-        operationKeys: body.operation ? Object.keys(body.operation) : null,
-        fullBody: body,
-      });
-
-      return NextResponse.json({ error: "Missing orderId" }, { status: 400 });
-    }
-
-    console.log("Extracted webhook data:", {
-      orderId,
-      transactionId,
-      amount,
-      currency,
-      status,
-      operationResult: body.operation?.operationResult,
-    });
-
-    // Find reservation by order ID (stored in paymentTransactionId)
-    const reservation = await db.query.reservationsTable.findFirst({
-      where: eq(reservationsTable.paymentTransactionId, orderId),
-    });
-
-    if (!reservation) {
-      console.error("Reservation not found for orderId:", orderId);
-
-      return NextResponse.json(
-        { error: "Reservation not found" },
-        { status: 404 },
-      );
-    }
-
-    if (
-      !body.securityToken ||
-      body.securityToken !== reservation.paymentSecurityToken
-    ) {
-      console.error("Invalid Nexi webhook security token", { orderId });
-
-      return NextResponse.json(
-        { error: "Invalid security token" },
-        { status: 401 },
-      );
-    }
-
-    const isCapturedAuthorization =
-      operationType === "AUTHORIZATION" &&
-      status === "EXECUTED" &&
-      operation?.additionalData?.status === "CAPTURED";
-
-    if (
-      operationType &&
-      operationType !== "CAPTURE" &&
-      !isCapturedAuthorization
-    ) {
-      return NextResponse.json({
-        message: "Notification acknowledged",
-        operationType,
-      });
-    }
-
-    if (transactionId) {
-      await db
-        .update(reservationsTable)
-        .set({ paymentOperationId: transactionId, updatedAt: new Date() })
-        .where(eq(reservationsTable.id, reservation.id));
-    }
-
-    // Parse payment result from webhook
-    const paymentResult = {
-      success:
-        status === "EXECUTED" ||
-        status === "authorized" ||
-        status === "captured" ||
-        status === "success",
-      transactionId: transactionId,
-      amount: amount,
-      currency: currency,
-      status: status,
-      operation: operation,
+interface StripeEvent {
+  id?: string;
+  type?: string;
+  data?: {
+    object?: {
+      id?: string;
+      metadata?: Record<string, string>;
     };
-
-    // Process payment result
-    const isSuccess = await processPaymentResult(reservation.id, paymentResult);
-
-    if (isSuccess) {
-      console.log(
-        "Payment processed successfully for reservation:",
-        reservation.id,
-      );
-    } else {
-      console.error(
-        "Payment processing failed for reservation:",
-        reservation.id,
-      );
-    }
-
-    // Return success response to Nexi
-    return NextResponse.json({
-      message: "Webhook processed successfully",
-      reservationId: reservation.id,
-      processed: isSuccess,
-    });
-  } catch (error) {
-    console.error("Error processing webhook:", error);
-
-    return NextResponse.json(
-      {
-        error: "Internal server error",
-        details: error instanceof Error ? error.message : "Unknown error",
-      },
-      { status: 500 },
-    );
-  }
+  };
 }
 
-// Handle GET requests for webhook testing
-export async function GET(request: NextRequest) {
-  return NextResponse.json({
-    message: "Nexi Payment Webhook Endpoint",
-    timestamp: new Date().toISOString(),
-    status: "active",
+const PAID_EVENTS = new Set([
+  "checkout.session.completed",
+  "checkout.session.async_payment_succeeded",
+]);
+const FAILED_EVENTS = new Set([
+  "checkout.session.expired",
+  "checkout.session.async_payment_failed",
+]);
+
+export async function POST(request: NextRequest) {
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+  // Stripe retries until the endpoint answers 2xx, so a missing secret only delays the events.
+  if (!webhookSecret) {
+    console.error("STRIPE_WEBHOOK_SECRET is not configured");
+
+    return NextResponse.json(
+      { error: "Webhook is not configured" },
+      { status: 503 },
+    );
+  }
+
+  // The signature covers the exact bytes Stripe sent.
+  const rawBody = await request.text();
+
+  if (
+    !verifyStripeSignature(
+      rawBody,
+      request.headers.get("stripe-signature"),
+      webhookSecret,
+    )
+  ) {
+    return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+  }
+
+  let event: StripeEvent;
+
+  try {
+    event = JSON.parse(rawBody) as StripeEvent;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+
+  const session = event.data?.object;
+  const reservationId = Number(session?.metadata?.reservation_id);
+  const isPaidEvent = PAID_EVENTS.has(event.type ?? "");
+  const isFailedEvent = FAILED_EVENTS.has(event.type ?? "");
+
+  // Other events, and sessions this app did not create, are acknowledged and ignored.
+  if (
+    (!isPaidEvent && !isFailedEvent) ||
+    !session?.id ||
+    !Number.isInteger(reservationId) ||
+    reservationId <= 0
+  ) {
+    return NextResponse.json({ received: true, ignored: true });
+  }
+
+  if (isPaidEvent) {
+    const outcome = await confirmCardPayment(reservationId, session.id);
+
+    console.log("Stripe webhook handled", {
+      event: event.id,
+      type: event.type,
+      reservationId,
+      outcome,
+    });
+
+    // A non-2xx answer makes Stripe send the event again later.
+    if (outcome === "failed") {
+      return NextResponse.json({ error: "Retry" }, { status: 500 });
+    }
+
+    return NextResponse.json({ received: true, outcome });
+  }
+
+  const cancelled = await failCardPayment(reservationId, session.id);
+
+  console.log("Stripe webhook handled", {
+    event: event.id,
+    type: event.type,
+    reservationId,
+    cancelled,
   });
+
+  return NextResponse.json({ received: true, cancelled });
 }

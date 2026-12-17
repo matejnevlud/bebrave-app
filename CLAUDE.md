@@ -28,7 +28,7 @@ BeBrave Studio is a Next.js 15 fitness studio application for managing group fit
 - **Next.js 15** with App Router and TypeScript
 - **HeroUI v2** for components, **Tailwind CSS** for styling
 - **Drizzle ORM** with **PostgreSQL** database
-- **Nexi** for payment processing with hosted payment pages
+- **Stripe Checkout** for card payments (plain REST in `lib/services/stripe.ts`, no SDK)
 - **Puppeteer** for PDF invoice generation
 - **Resend** for email notifications
 - **HLS.js** with Cloudflare Stream for video playback
@@ -112,10 +112,10 @@ Uses HLS.js for video playback on homepage with Cloudflare Stream integration.
 
 ### Payment Integration
 
-- **Nexi payment gateway** for credit card processing
+- **Stripe Checkout** for credit card processing (hosted payment page)
 - Multiple payment methods: on-site, QR, credit card, customer credit
 - Payment webhook handling at `/api/payment/webhook`
-- Security tokens and hosted payment pages
+- Card reservations are confirmed only after the Checkout Session is verified as paid with Stripe (success page or webhook)
 - Transaction status tracking and validation
 
 ### Invoice Management
@@ -130,7 +130,7 @@ Uses HLS.js for video playback on homepage with Cloudflare Stream integration.
 
 - `/api/invoices/[id]/pdf` - Generate and download invoice PDFs
 - `/api/invoices/[id]/email` - Send invoices via email
-- `/api/payment/webhook` - Handle Nexi payment notifications
+- `/api/payment/webhook` - Handle Stripe webhook events (signed with STRIPE_WEBHOOK_SECRET)
 - `/api/uploads/[query]` - File upload handling
 
 ### Admin Features

@@ -27,7 +27,7 @@ import { Icon } from "@iconify/react";
 import dynamic from "next/dynamic";
 
 import { getInvoices, updateInvoiceStatus } from "@/db/actions";
-import { nexiPaymentService } from "@/lib/services/nexi";
+import { formatCzk } from "@/lib/utils/money";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 
@@ -239,7 +239,7 @@ export default function AdminInvoicesPage() {
                   Celková částka
                 </p>
                 <p className="text-2xl font-bold">
-                  {nexiPaymentService.formatAmount(stats.totalAmount)}
+                  {formatCzk(stats.totalAmount)}
                 </p>
               </div>
               <div className="w-8 h-8 rounded-full bg-green-100 flex items-center justify-center">
@@ -372,7 +372,7 @@ export default function AdminInvoicesPage() {
                   </TableCell>
                   <TableCell>
                     <div className="font-semibold">
-                      {nexiPaymentService.formatAmount(invoice.totalAmount)}
+                      {formatCzk(invoice.totalAmount)}
                     </div>
                   </TableCell>
                   <TableCell>

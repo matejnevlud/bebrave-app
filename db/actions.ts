@@ -30,7 +30,15 @@ import { reservationEmail } from "@/db/reservation_email";
 import { reservation500Email } from "@/db/reservation_500_email";
 import { monthlyInvoiceSummaryEmail } from "@/db/monthly_invoice_summary_email";
 import { PDFMonthlySummaryService } from "@/lib/services/pdf-monthly-summary";
-import { nexiPaymentService } from "@/lib/services/nexi";
+import {
+  createCheckoutSession,
+  expireCheckoutSession,
+  getCheckoutSession,
+  isCheckoutSessionId,
+  paymentIntentOf,
+  type StripeCheckoutSession,
+} from "@/lib/services/stripe";
+import { toHalere } from "@/lib/utils/money";
 import { PDFInvoiceService } from "@/lib/services/pdf-invoice";
 import { generateSecureInvoicePdfUrl } from "@/lib/invoice-security";
 import { picnicReservationEmail } from "@/db/picnic_reservation_email";
@@ -583,6 +591,28 @@ export async function updateClassType(
   }
 }
 
+/** "st 16. 12. 2026" for the payment page; the raw value when it is not a date. */
+function formatClassDate(date: string): string {
+  const parsed = new Date(date);
+
+  if (Number.isNaN(parsed.getTime())) return date;
+
+  return parsed.toLocaleDateString("cs-CZ", {
+    weekday: "short",
+    day: "numeric",
+    month: "numeric",
+    year: "numeric",
+  });
+}
+
+function getBaseUrl(): string {
+  return process.env.VERCEL_URL
+    ? `https://${process.env.VERCEL_URL}`
+    : process.env.NODE_ENV === "development"
+      ? "http://localhost:3000"
+      : "https://bebravestudio.cz";
+}
+
 export async function createReservation(
   classWithRelations: ClassWithRelations,
   userId?: string,
@@ -602,17 +632,25 @@ export async function createReservation(
 
     const paymentMethod = userData?.paymentMethod || "osobne";
     const amount = classWithRelations.classType.price;
-    const amountInCents = nexiPaymentService.convertToCents(amount);
-    // Note: For testing purposes, uncomment the line below to use 20 cents instead
-    // const amountInCents = 20;
+    const amountInCents = toHalere(amount);
 
     // Handle different payment methods
     if (paymentMethod === "credit_card") {
+      // The price comes from the database, never from the client's copy of the class.
+      const classFromDb = await db.query.classesTable.findFirst({
+        where: eq(classesTable.id, classWithRelations.id),
+        with: { classType: true, trainer: true },
+      });
+
+      if (!classFromDb) throw new Error("Class not found");
+
+      const cardAmount = toHalere(classFromDb.classType.price);
+
       // Create reservation with pending payment status
       const [reservation] = await db
         .insert(reservationsTable)
         .values({
-          classId: classWithRelations.id,
+          classId: classFromDb.id,
           userId: dotyposUserId,
           status: "pending_payment",
           firstName: userData?.firstName,
@@ -621,51 +659,31 @@ export async function createReservation(
           phone: userData?.phone,
           paymentMethod: "credit_card",
           paymentStatus: "pending",
-          paymentAmount: amountInCents,
+          paymentAmount: cardAmount,
           paymentCurrency: "CZK",
         })
         .returning();
 
-      // Create payment session with Nexi
-      const baseUrl = process.env.VERCEL_URL
-        ? `https://${process.env.VERCEL_URL}`
-        : process.env.NODE_ENV === "development"
-          ? "http://localhost:3000"
-          : "https://bebravestudio.cz";
-
-      const paymentSessionData = {
-        amount: amountInCents,
-        orderId: `bebrave-${reservation.id}-${Date.now()}`,
-        description: `${classWithRelations.classType.name} - ${classWithRelations.trainer.name}`,
-        customerInfo: {
-          name: `${userData.firstName} ${userData.lastName}`,
-          email: userData.email,
-          phone: userData.phone,
-          address: userData.address || "Customer Address",
-          city: userData.city || "Prague",
-          postalCode: userData.postalCode || "11000",
-          country: userData.country || "CZE",
-        },
-        resultUrl: `${baseUrl}/reservation/payment/success?reservationId=${reservation.id}`,
+      const baseUrl = getBaseUrl();
+      const checkoutSession = await createCheckoutSession({
+        reservationId: reservation.id,
+        amount: cardAmount,
+        description: `${classFromDb.classType.name} - ${classFromDb.trainer.name}, ${formatClassDate(classFromDb.date)} ${classFromDb.time}`,
+        customerEmail: userData?.email,
+        successUrl: `${baseUrl}/reservation/payment/success?reservationId=${reservation.id}&session_id={CHECKOUT_SESSION_ID}`,
         cancelUrl: `${baseUrl}/reservation/payment/cancel?reservationId=${reservation.id}`,
-        notificationUrl: `${baseUrl}/api/payment/webhook`,
-      };
+      });
 
-      const paymentSession =
-        await nexiPaymentService.createPaymentSession(paymentSessionData);
-
-      // Update reservation with payment session info
       await db
         .update(reservationsTable)
         .set({
-          paymentTransactionId: paymentSession.orderId,
-          paymentSecurityToken: paymentSession.securityToken,
-          paymentHostedPageUrl: paymentSession.hostedPage,
+          paymentTransactionId: checkoutSession.id,
+          paymentHostedPageUrl: checkoutSession.url,
         })
         .where(eq(reservationsTable.id, reservation.id));
 
-      // Redirect to payment page
-      return paymentSession.hostedPage;
+      // Redirect to Stripe's payment page
+      return checkoutSession.url;
     } else if (paymentMethod === "kredit") {
       if (!dotyposUserId)
         throw new Error("Nemůžeme získat ID zákazníka v Dotypos");
@@ -807,9 +825,126 @@ export async function getReservationWithDetails(reservationId: number) {
   }
 }
 
-export async function processPaymentResult(
+export type CardPaymentOutcome =
+  | "paid"
+  | "already_paid"
+  | "not_paid"
+  | "failed"
+  | "unknown_payment";
+
+/**
+ * The Checkout Session of a card reservation, read from Stripe. Only a session this reservation
+ * started counts: its id is stored on the reservation and names the reservation in metadata.
+ */
+async function loadCardSession(
   reservationId: number,
-  paymentResult: any,
+  sessionId: string,
+): Promise<{
+  reservation: typeof reservationsTable.$inferSelect;
+  session: StripeCheckoutSession;
+} | null> {
+  if (!Number.isInteger(reservationId) || !isCheckoutSessionId(sessionId)) {
+    return null;
+  }
+
+  const reservation = await db.query.reservationsTable.findFirst({
+    where: eq(reservationsTable.id, reservationId),
+  });
+
+  if (
+    !reservation ||
+    reservation.paymentMethod !== "credit_card" ||
+    reservation.paymentTransactionId !== sessionId
+  ) {
+    return null;
+  }
+
+  const session = await getCheckoutSession(sessionId);
+
+  if (session.metadata?.reservation_id !== String(reservationId)) return null;
+
+  return { reservation, session };
+}
+
+/**
+ * Confirms a card reservation once Stripe says its Checkout Session is paid with the full price.
+ * Called from the success page (customer is back from Stripe) and from the webhook; whichever is
+ * first confirms, the other finds it done.
+ */
+export async function confirmCardPayment(
+  reservationId: number,
+  sessionId: string,
+): Promise<CardPaymentOutcome> {
+  try {
+    const loaded = await loadCardSession(reservationId, sessionId);
+
+    if (!loaded) return "unknown_payment";
+
+    const { reservation, session } = loaded;
+
+    if (reservation.paymentStatus === "completed") return "already_paid";
+    if (
+      session.payment_status !== "paid" ||
+      session.amount_total !== reservation.paymentAmount ||
+      session.currency?.toLowerCase() !== "czk"
+    ) {
+      return "not_paid";
+    }
+
+    const paymentIntentId = paymentIntentOf(session);
+
+    if (paymentIntentId) {
+      await db
+        .update(reservationsTable)
+        .set({ paymentOperationId: paymentIntentId, updatedAt: new Date() })
+        .where(eq(reservationsTable.id, reservationId));
+    }
+
+    return (await finalizeReservationPayment(reservationId, true))
+      ? "paid"
+      : "failed";
+  } catch (error) {
+    console.error("Error confirming card payment:", error);
+
+    return "failed";
+  }
+}
+
+/**
+ * Cancels a card reservation whose Checkout Session can no longer be paid (expired, or an
+ * asynchronous payment failed). Called from the webhook only.
+ */
+export async function failCardPayment(
+  reservationId: number,
+  sessionId: string,
+): Promise<boolean> {
+  try {
+    const loaded = await loadCardSession(reservationId, sessionId);
+
+    if (!loaded) return false;
+    if (loaded.reservation.paymentStatus === "completed") return false;
+    if (loaded.session.payment_status === "paid") return false;
+    const isDead =
+      loaded.session.status === "expired" ||
+      (loaded.session.status === "complete" &&
+        loaded.session.payment_status === "unpaid");
+
+    if (!isDead) return false;
+
+    await finalizeReservationPayment(reservationId, false);
+
+    return true;
+  } catch (error) {
+    console.error("Error failing card payment:", error);
+
+    return false;
+  }
+}
+
+/** Not exported: callers must have checked the payment with Stripe first. */
+async function finalizeReservationPayment(
+  reservationId: number,
+  success: boolean,
 ): Promise<boolean> {
   try {
     const reservation = await getReservationWithDetails(reservationId);
@@ -820,16 +955,28 @@ export async function processPaymentResult(
 
     if (reservation.paymentStatus === "completed") return true;
 
-    if (paymentResult.success) {
-      // Update reservation status
-      await db
+    if (success) {
+      // Only the first of webhook and success page gets the row, so the invoice and the
+      // confirmation e-mail go out once.
+      const confirmed = await db
         .update(reservationsTable)
         .set({
           status: "confirmed",
           paymentStatus: "completed",
           paymentCompletedAt: new Date(),
         })
-        .where(eq(reservationsTable.id, reservationId));
+        .where(
+          and(
+            eq(reservationsTable.id, reservationId),
+            or(
+              isNull(reservationsTable.paymentStatus),
+              sql`${reservationsTable.paymentStatus} <> 'completed'`,
+            ),
+          ),
+        )
+        .returning({ id: reservationsTable.id });
+
+      if (confirmed.length === 0) return true;
 
       // Get customer data from Dotypos for accurate billing address
       let customerData = {
@@ -912,14 +1059,20 @@ export async function processPaymentResult(
 
       return true;
     } else {
-      // Payment failed
+      // Payment failed; a reservation paid in the meantime stays confirmed.
       await db
         .update(reservationsTable)
         .set({
           status: "cancelled",
           paymentStatus: "failed",
+          updatedAt: new Date(),
         })
-        .where(eq(reservationsTable.id, reservationId));
+        .where(
+          and(
+            eq(reservationsTable.id, reservationId),
+            eq(reservationsTable.paymentStatus, "pending"),
+          ),
+        );
 
       return false;
     }
@@ -946,8 +1099,7 @@ async function generateInvoice(
     const nextInvoiceNumber = (lastInvoice?.invoiceNumber || 0) + 1;
 
     const totalPriceInCzk = classWithRelations.classType.price;
-    const totalAmountInCents =
-      nexiPaymentService.convertToCents(totalPriceInCzk);
+    const totalAmountInCents = toHalere(totalPriceInCzk);
 
     // Calculate VAT (21% is already included in the total price)
     const vatRate = 21;
@@ -1391,10 +1543,42 @@ export async function updateInvoiceStatus(
 }
 
 // Cancel reservation payment
+/**
+ * The customer left Stripe's payment page without paying. Closes the Checkout Session first so it
+ * cannot be paid later, then frees the place. Only a card reservation still waiting for its
+ * payment can be cancelled this way; one Stripe already took the money for is confirmed instead.
+ */
 export async function cancelReservationPayment(
   reservationId: number,
 ): Promise<boolean> {
   try {
+    const reservation = await db.query.reservationsTable.findFirst({
+      where: eq(reservationsTable.id, reservationId),
+    });
+
+    if (
+      !reservation ||
+      reservation.paymentMethod !== "credit_card" ||
+      reservation.paymentStatus !== "pending"
+    ) {
+      return false;
+    }
+
+    if (
+      reservation.paymentTransactionId &&
+      isCheckoutSessionId(reservation.paymentTransactionId)
+    ) {
+      const session = await expireCheckoutSession(
+        reservation.paymentTransactionId,
+      );
+
+      if (session.payment_status === "paid") {
+        await confirmCardPayment(reservationId, session.id);
+
+        return false;
+      }
+    }
+
     await db
       .update(reservationsTable)
       .set({
@@ -1402,7 +1586,12 @@ export async function cancelReservationPayment(
         paymentStatus: "cancelled",
         updatedAt: new Date(),
       })
-      .where(eq(reservationsTable.id, reservationId));
+      .where(
+        and(
+          eq(reservationsTable.id, reservationId),
+          eq(reservationsTable.paymentStatus, "pending"),
+        ),
+      );
 
     return true;
   } catch (error) {

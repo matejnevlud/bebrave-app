@@ -1,9 +1,3 @@
-import type {
-  NexiOperation,
-  NexiRefundAction,
-  NexiRefundResponse,
-} from "@/lib/services/nexi";
-
 import { NextRequest, NextResponse } from "next/server";
 import { and, eq, ne, sql } from "drizzle-orm";
 
@@ -13,161 +7,87 @@ import {
   paymentRefundsTable,
   reservationsTable,
 } from "@/db/schema";
-import { nexiPaymentService } from "@/lib/services/nexi";
+import {
+  createRefund,
+  getCheckoutSession,
+  getPaymentIntent,
+  isCheckoutSessionId,
+  paymentIntentOf,
+  type StripeRefund,
+} from "@/lib/services/stripe";
 import { getAdminSession, isSuperAdminRequest } from "@/lib/server-auth";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-const findRefundAction = (
-  actions: NexiRefundAction[],
-): NexiRefundAction | null =>
-  actions.find((action) => action.action === "REFUND") || null;
+class RefundUnavailableError extends Error {}
 
-const isCompletedRefund = (operation: NexiOperation): boolean =>
-  operation.operationResult === "REFUNDED" ||
-  operation.operationResult === "EXECUTED";
-
-const getOperationPriority = (operation: NexiOperation): number => {
-  if (operation.operationType === "CAPTURE") return 0;
-  if (operation.operationType === "AUTHORIZATION") return 1;
-
-  return 2;
-};
-
-const getHostedPagePaymentId = (
-  hostedPageUrl: string | null,
-): string | null => {
-  if (!hostedPageUrl) return null;
-
-  try {
-    const url = new URL(hostedPageUrl);
-
-    return (
-      url.searchParams.get("paymentid") || url.searchParams.get("paymentId")
-    );
-  } catch {
-    return null;
-  }
-};
-
-const findRefundableOperation = async (
-  orderId: string,
-  candidateOperationIds: string[],
-): Promise<NexiOperation | null> => {
-  const [orderOperationsResult, matchingOperationsResult] =
-    await Promise.allSettled([
-      nexiPaymentService.getOrderOperations(orderId),
-      nexiPaymentService.findOrderOperations(orderId),
-    ]);
-  const orderOperations =
-    orderOperationsResult.status === "fulfilled"
-      ? orderOperationsResult.value
-      : [];
-  const matchingOperations =
-    matchingOperationsResult.status === "fulfilled"
-      ? matchingOperationsResult.value
-      : [];
-  const candidateOperations: NexiOperation[] = candidateOperationIds.map(
-    (operationId) => ({ operationId }),
-  );
-
-  if (orderOperationsResult.status === "rejected") {
-    console.warn("Unable to load XPay order operations", {
-      error: orderOperationsResult.reason,
-      orderId,
-    });
-  }
-  if (matchingOperationsResult.status === "rejected") {
-    console.warn("Unable to search XPay operations", {
-      error: matchingOperationsResult.reason,
-      orderId,
-    });
-  }
-
-  const uniqueOperations = Array.from(
-    new Map(
-      [...orderOperations, ...matchingOperations, ...candidateOperations].map(
-        (operation) => [operation.operationId, operation],
-      ),
-    ).values(),
-  ).sort((first, second) => {
-    const priorityDifference =
-      getOperationPriority(first) - getOperationPriority(second);
-
-    if (priorityDifference !== 0) return priorityDifference;
-
-    return (second.operationTime || "").localeCompare(
-      first.operationTime || "",
-    );
-  });
-
-  for (const operation of uniqueOperations) {
-    try {
-      const actions = await nexiPaymentService.getRefundActions(
-        operation.operationId,
-      );
-
-      if (findRefundAction(actions)) return operation;
-    } catch (error) {
-      console.warn(
-        `Unable to load XPay actions for ${operation.operationType || "unknown"} operation`,
-        error,
-      );
-    }
-  }
-
-  if (uniqueOperations.length > 0) {
-    console.warn(
-      "No refundable XPay operation found",
-      uniqueOperations.map((operation) => ({
-        operationResult: operation.operationResult,
-        operationType: operation.operationType,
-      })),
-    );
-  }
-
-  return null;
-};
-
-const getReservationAndCapture = async (reservationId: number) => {
+/**
+ * The Stripe PaymentIntent of a paid card reservation and how much of it can still go back.
+ * Reservations paid through Nexi before the switch to Stripe are refunded in Nexi's own admin.
+ */
+const getRefundablePayment = async (reservationId: number) => {
   const reservation = await db.query.reservationsTable.findFirst({
     where: eq(reservationsTable.id, reservationId),
   });
 
-  if (!reservation) throw new Error("Reservation not found");
+  if (!reservation) throw new RefundUnavailableError("Rezervace neexistuje.");
   if (reservation.paymentMethod !== "credit_card") {
-    throw new Error("Only card payments can be refunded through XPay");
-  }
-  if (!reservation.paymentTransactionId) {
-    throw new Error("Reservation has no XPay order ID");
-  }
-
-  let captureOperationId = reservation.paymentOperationId;
-
-  if (!captureOperationId) {
-    const hostedPagePaymentId = getHostedPagePaymentId(
-      reservation.paymentHostedPageUrl,
+    throw new RefundUnavailableError(
+      "Přes Stripe lze vrátit jen platbu kartou.",
     );
-    const refundableOperation = await findRefundableOperation(
-      reservation.paymentTransactionId,
-      hostedPagePaymentId ? [hostedPagePaymentId] : [],
+  }
+  if (
+    !reservation.paymentTransactionId ||
+    !isCheckoutSessionId(reservation.paymentTransactionId)
+  ) {
+    throw new RefundUnavailableError(
+      "Tato rezervace byla zaplacena přes Nexi. Vraťte ji prosím v administraci Nexi.",
     );
+  }
 
-    if (!refundableOperation) {
-      throw new Error(
-        "No refundable XPay payment was found for this reservation",
-      );
+  let paymentIntentId = reservation.paymentOperationId;
+
+  if (!paymentIntentId) {
+    const session = await getCheckoutSession(reservation.paymentTransactionId);
+
+    paymentIntentId = paymentIntentOf(session);
+    if (!paymentIntentId || session.payment_status !== "paid") {
+      throw new RefundUnavailableError("Rezervace nemá dokončenou platbu.");
     }
-
-    captureOperationId = refundableOperation.operationId;
     await db
       .update(reservationsTable)
-      .set({ paymentOperationId: captureOperationId, updatedAt: new Date() })
+      .set({ paymentOperationId: paymentIntentId, updatedAt: new Date() })
       .where(eq(reservationsTable.id, reservation.id));
   }
 
-  return { captureOperationId, reservation };
+  const paymentIntent = await getPaymentIntent(paymentIntentId);
+
+  if (paymentIntent.status !== "succeeded") {
+    throw new RefundUnavailableError("Platba není dokončená.");
+  }
+
+  const alreadyRefunded =
+    paymentIntent.latest_charge &&
+    typeof paymentIntent.latest_charge !== "string"
+      ? paymentIntent.latest_charge.amount_refunded
+      : 0;
+
+  return {
+    currency: paymentIntent.currency.toUpperCase(),
+    maxAmount: Math.max(0, paymentIntent.amount_received - alreadyRefunded),
+    paymentIntentId,
+    reservation,
+  };
+};
+
+const errorResponse = (error: unknown, fallback: string) => {
+  console.error(fallback, error);
+
+  return NextResponse.json(
+    { error: error instanceof Error ? error.message : fallback },
+    { status: error instanceof RefundUnavailableError ? 409 : 502 },
+  );
 };
 
 export async function GET(
@@ -192,43 +112,25 @@ export async function GET(
       );
     }
 
-    const { captureOperationId } =
-      await getReservationAndCapture(reservationId);
-    const actions =
-      await nexiPaymentService.getRefundActions(captureOperationId);
-    const refundAction = findRefundAction(actions);
+    const { currency, maxAmount, paymentIntentId } =
+      await getRefundablePayment(reservationId);
 
-    if (!refundAction) {
+    if (maxAmount <= 0) {
       return NextResponse.json(
-        { error: "XPay does not currently allow a refund for this payment" },
+        { error: "Platba už byla vrácena celá." },
         { status: 409 },
       );
     }
 
-    const defaultAmount = Number(refundAction.defaultAmount);
-    const maxAmount = Number(refundAction.maxAmount);
-    const minAmount = Number(refundAction.minAmount);
-
-    if (![defaultAmount, maxAmount, minAmount].every(Number.isFinite)) {
-      throw new Error("XPay returned invalid refund limits");
-    }
-
     return NextResponse.json({
-      captureOperationId,
-      currency: refundAction.currency,
-      defaultAmount,
+      captureOperationId: paymentIntentId,
+      currency,
+      defaultAmount: maxAmount,
       maxAmount,
-      minAmount,
+      minAmount: 1,
     });
   } catch (error) {
-    console.error("Error loading XPay refund availability:", error);
-
-    return NextResponse.json(
-      {
-        error: error instanceof Error ? error.message : "Refund lookup failed",
-      },
-      { status: 502 },
-    );
+    return errorResponse(error, "Refund lookup failed");
   }
 }
 
@@ -252,6 +154,7 @@ export async function POST(
       description?: string;
       requestId?: string;
     };
+    const amount = Number(body.amount);
 
     if (!Number.isInteger(reservationId)) {
       return NextResponse.json(
@@ -259,7 +162,7 @@ export async function POST(
         { status: 400 },
       );
     }
-    if (!Number.isInteger(body.amount) || Number(body.amount) <= 0) {
+    if (!Number.isInteger(amount) || amount <= 0) {
       return NextResponse.json(
         { error: "Refund amount must be a positive integer" },
         { status: 400 },
@@ -282,7 +185,7 @@ export async function POST(
     if (
       existingRefund &&
       (existingRefund.reservationId !== reservationId ||
-        existingRefund.amount !== Number(body.amount))
+        existingRefund.amount !== amount)
     ) {
       return NextResponse.json(
         { error: "Refund request ID was already used" },
@@ -290,57 +193,40 @@ export async function POST(
       );
     }
 
-    const { captureOperationId, reservation } =
-      await getReservationAndCapture(reservationId);
-    let refund = existingRefund;
-    let currency = existingRefund?.currency;
-    let description =
-      existingRefund?.description ||
-      body.description?.trim().slice(0, 500) ||
-      `Refund for BeBrave reservation ${reservation.id}`;
+    const { currency, maxAmount, paymentIntentId, reservation } =
+      await getRefundablePayment(reservationId);
 
     if (
       existingRefund &&
-      existingRefund.captureOperationId !== captureOperationId
+      existingRefund.captureOperationId !== paymentIntentId
     ) {
       return NextResponse.json(
-        { error: "Refund request belongs to another XPay operation" },
+        { error: "Refund request belongs to another payment" },
         { status: 409 },
       );
     }
 
+    let refund = existingRefund;
+
     if (!refund) {
-      const actions =
-        await nexiPaymentService.getRefundActions(captureOperationId);
-      const refundAction = findRefundAction(actions);
-
-      if (!refundAction) {
-        return NextResponse.json(
-          { error: "XPay does not currently allow a refund for this payment" },
-          { status: 409 },
-        );
-      }
-
-      const minAmount = Number(refundAction.minAmount);
-      const maxAmount = Number(refundAction.maxAmount);
-
-      if (Number(body.amount) < minAmount || Number(body.amount) > maxAmount) {
+      if (amount > maxAmount) {
         return NextResponse.json(
           {
-            error: `Refund must be between ${minAmount} and ${maxAmount} minor currency units`,
+            error: `Vrátit lze nejvýše ${(maxAmount / 100).toFixed(2)} ${currency}.`,
           },
           { status: 400 },
         );
       }
 
-      currency = refundAction.currency;
       [refund] = await db
         .insert(paymentRefundsTable)
         .values({
-          amount: Number(body.amount),
-          captureOperationId,
+          amount,
+          captureOperationId: paymentIntentId,
           currency,
-          description,
+          description:
+            body.description?.trim().slice(0, 500) ||
+            `Refund for BeBrave reservation ${reservation.id}`,
           idempotencyKey: body.requestId,
           requestedBy: session?.username || "admin",
           reservationId,
@@ -348,35 +234,28 @@ export async function POST(
         .returning();
     }
 
-    if (!refund || !currency) {
-      throw new Error("Refund could not be initialized");
-    }
+    if (!refund) throw new Error("Refund could not be initialized");
 
-    let refundResponse: NexiRefundResponse;
-    let refundOperation: NexiOperation;
+    let stripeRefund: StripeRefund;
 
     try {
-      refundResponse = await nexiPaymentService.refundOperation(
-        captureOperationId,
-        Number(body.amount),
-        currency,
-        description,
-        body.requestId,
-      );
+      // The same request ID makes Stripe answer a retry with the first refund, never a second one.
+      stripeRefund = await createRefund({
+        amount,
+        idempotencyKey: body.requestId,
+        paymentIntentId,
+        reservationId,
+      });
 
       await db
         .update(paymentRefundsTable)
         .set({
           error: null,
-          refundOperationId: refundResponse.operationId,
+          refundOperationId: stripeRefund.id,
           status: "pending",
           updatedAt: new Date(),
         })
         .where(eq(paymentRefundsTable.id, refund.id));
-
-      refundOperation = await nexiPaymentService.getOperation(
-        refundResponse.operationId,
-      );
     } catch (error) {
       await db
         .update(paymentRefundsTable)
@@ -389,17 +268,15 @@ export async function POST(
 
       throw error;
     }
-    const isCompleted = isCompletedRefund(refundOperation);
 
-    if (!isCompleted) {
+    if (stripeRefund.status !== "succeeded") {
       return NextResponse.json(
-        {
-          operationId: refundResponse.operationId,
-          status: refundOperation.operationResult || "PENDING",
-        },
-        { status: 202 },
+        { operationId: stripeRefund.id, status: stripeRefund.status },
+        { status: stripeRefund.status === "failed" ? 502 : 202 },
       );
     }
+
+    const refundId = refund.id;
 
     await db.transaction(async (transaction) => {
       const completedRefunds = await transaction
@@ -407,7 +284,7 @@ export async function POST(
         .set({ status: "completed", updatedAt: new Date() })
         .where(
           and(
-            eq(paymentRefundsTable.id, refund.id),
+            eq(paymentRefundsTable.id, refundId),
             ne(paymentRefundsTable.status, "completed"),
           ),
         )
@@ -417,8 +294,8 @@ export async function POST(
         const updatedReservations = await transaction
           .update(reservationsTable)
           .set({
-            paymentStatus: sql<string>`CASE WHEN ${reservationsTable.refundedAmount} + ${Number(body.amount)} >= COALESCE(${reservationsTable.paymentAmount}, 0) THEN 'refunded' ELSE 'partially_refunded' END`,
-            refundedAmount: sql`${reservationsTable.refundedAmount} + ${Number(body.amount)}`,
+            paymentStatus: sql<string>`CASE WHEN ${reservationsTable.refundedAmount} + ${amount} >= COALESCE(${reservationsTable.paymentAmount}, 0) THEN 'refunded' ELSE 'partially_refunded' END`,
+            refundedAmount: sql`${reservationsTable.refundedAmount} + ${amount}`,
             updatedAt: new Date(),
           })
           .where(eq(reservationsTable.id, reservationId))
@@ -437,17 +314,12 @@ export async function POST(
     });
 
     return NextResponse.json({
-      amount: Number(body.amount),
+      amount,
       currency,
-      operationId: refundResponse.operationId,
+      operationId: stripeRefund.id,
       status: "REFUNDED",
     });
   } catch (error) {
-    console.error("Error refunding XPay payment:", error);
-
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Refund failed" },
-      { status: 502 },
-    );
+    return errorResponse(error, "Refund failed");
   }
 }

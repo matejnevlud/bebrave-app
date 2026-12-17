@@ -10,11 +10,12 @@ import Image from "next/image";
 // @ts-ignore
 import confetti from "canvas-confetti";
 
-import { getReservationWithDetails, processPaymentResult } from "@/db/actions";
+import { confirmCardPayment, getReservationWithDetails } from "@/db/actions";
 
 function PaymentSuccessContent() {
   const searchParams = useSearchParams();
   const reservationId = searchParams.get("reservationId");
+  const sessionId = searchParams.get("session_id");
   const [isProcessing, setIsProcessing] = useState(true);
   const [isSuccess, setIsSuccess] = useState(false);
   const [reservationDetails, setReservationDetails] = useState<any>(null);
@@ -51,13 +52,24 @@ function PaymentSuccessContent() {
           return;
         }
 
-        // Anything that is not an outright failure is treated as paid right
-        // away - the customer landed on the result URL, so don't make them
-        // wait for the webhook to confirm the payment.
+        // The reservation is confirmed only once Stripe says the session is
+        // paid (checked on the server); the webhook may already have done it.
         if (details.paymentStatus !== "completed") {
-          await processPaymentResult(parseInt(reservationId), {
-            success: true,
-          });
+          const outcome = sessionId
+            ? await confirmCardPayment(parseInt(reservationId), sessionId)
+            : "unknown_payment";
+
+          if (outcome !== "paid" && outcome !== "already_paid") {
+            setIsSuccess(false);
+            setIsProcessing(false);
+            setErrorMessage(
+              outcome === "not_paid"
+                ? "Platba zatím nebyla potvrzena. Potvrzení vám přijde e-mailem, jakmile ji platební brána dokončí."
+                : "Platbu se nepodařilo ověřit. Pokud byly peníze strženy, kontaktujte nás prosím.",
+            );
+
+            return;
+          }
 
           const confirmed = await getReservationWithDetails(
             parseInt(reservationId),
@@ -82,7 +94,7 @@ function PaymentSuccessContent() {
     };
 
     checkReservationStatus();
-  }, [reservationId]);
+  }, [reservationId, sessionId]);
 
   if (isProcessing) {
     return (

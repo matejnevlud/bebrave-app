@@ -501,13 +501,13 @@ export default function AdminPage() {
 
       if (
         !confirm(
-          `Opravdu chcete přes XPay vrátit ${(amount / 100).toFixed(2)} ${availability.currency || "CZK"}?`,
+          `Opravdu chcete přes Stripe vrátit ${(amount / 100).toFixed(2)} ${availability.currency || "CZK"}?`,
         )
       ) {
         return;
       }
 
-      const refundRequestStorageKey = `xpay-refund-${reservationId}-${amount}`;
+      const refundRequestStorageKey = `stripe-refund-${reservationId}-${amount}`;
       const requestId =
         sessionStorage.getItem(refundRequestStorageKey) || crypto.randomUUID();
 
@@ -546,10 +546,10 @@ export default function AdminPage() {
 
       if (refundResponse.status === 202) {
         alert(
-          `XPay refund byl přijat a čeká na dokončení. Operace: ${refundResult.operationId || "neuvedena"}`,
+          `Refund ve Stripe byl přijat a čeká na dokončení. Operace: ${refundResult.operationId || "neuvedena"}`,
         );
       } else {
-        alert("Platba byla úspěšně vrácena přes XPay.");
+        alert("Platba byla úspěšně vrácena přes Stripe.");
       }
 
       await refreshSelectedClass();
