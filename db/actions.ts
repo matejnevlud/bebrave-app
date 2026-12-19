@@ -1,5 +1,7 @@
 "use server";
 
+import { randomUUID } from "node:crypto";
+
 import { desc, eq, max, or, sql, and, gte, lt, isNull } from "drizzle-orm";
 import axios from "axios";
 
@@ -17,7 +19,6 @@ import {
   TrainerWithRelations,
   trainerClassTypesTable,
   invoicesTable,
-  Invoice,
   vouchersTable,
   Voucher,
 } from "@/db/schema";
@@ -665,25 +666,29 @@ export async function createReservation(
         .returning();
 
       const baseUrl = getBaseUrl();
-      const checkoutSession = await createCheckoutSession({
-        reservationId: reservation.id,
-        amount: cardAmount,
-        description: `${classFromDb.classType.name} - ${classFromDb.trainer.name}, ${formatClassDate(classFromDb.date)} ${classFromDb.time}`,
-        customerEmail: userData?.email,
-        successUrl: `${baseUrl}/reservation/payment/success?reservationId=${reservation.id}&session_id={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${baseUrl}/reservation/payment/cancel?reservationId=${reservation.id}`,
-      });
+      const cancelToken = randomUUID();
 
-      await db
-        .update(reservationsTable)
-        .set({
-          paymentTransactionId: checkoutSession.id,
-          paymentHostedPageUrl: checkoutSession.url,
-        })
-        .where(eq(reservationsTable.id, reservation.id));
+      try {
+        const checkoutSession = await createCheckoutSession({
+          reservationId: reservation.id,
+          amount: cardAmount,
+          description: `${classFromDb.classType.name} - ${classFromDb.trainer.name}, ${formatClassDate(classFromDb.date)} ${classFromDb.time}`,
+          customerEmail: userData?.email,
+          successUrl: `${baseUrl}/reservation/payment/success?reservationId=${reservation.id}&session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${baseUrl}/reservation/payment/cancel?reservationId=${reservation.id}&token=${cancelToken}`,
+          cancelToken,
+        });
 
-      // Redirect to Stripe's payment page
-      return checkoutSession.url;
+        await db
+          .update(reservationsTable)
+          .set({ paymentTransactionId: checkoutSession.id })
+          .where(eq(reservationsTable.id, reservation.id));
+
+        return checkoutSession.url;
+      } catch (error) {
+        await closePendingPayment(reservation.id, "failed");
+        throw error;
+      }
     } else if (paymentMethod === "kredit") {
       if (!dotyposUserId)
         throw new Error("Nemůžeme získat ID zákazníka v Dotypos");
@@ -883,6 +888,7 @@ export async function confirmCardPayment(
     const { reservation, session } = loaded;
 
     if (reservation.paymentStatus === "completed") return "already_paid";
+    if (reservation.paymentStatus !== "pending") return "unknown_payment";
     if (
       session.payment_status !== "paid" ||
       session.amount_total !== reservation.paymentAmount ||
@@ -893,16 +899,9 @@ export async function confirmCardPayment(
 
     const paymentIntentId = paymentIntentOf(session);
 
-    if (paymentIntentId) {
-      await db
-        .update(reservationsTable)
-        .set({ paymentOperationId: paymentIntentId, updatedAt: new Date() })
-        .where(eq(reservationsTable.id, reservationId));
-    }
+    if (!paymentIntentId) return "failed";
 
-    return (await finalizeReservationPayment(reservationId, true))
-      ? "paid"
-      : "failed";
+    return await finalizeReservationPayment(reservationId, paymentIntentId);
   } catch (error) {
     console.error("Error confirming card payment:", error);
 
@@ -918,275 +917,213 @@ export async function failCardPayment(
   reservationId: number,
   sessionId: string,
 ): Promise<boolean> {
-  try {
-    const loaded = await loadCardSession(reservationId, sessionId);
+  const loaded = await loadCardSession(reservationId, sessionId);
 
-    if (!loaded) return false;
-    if (loaded.reservation.paymentStatus === "completed") return false;
-    if (loaded.session.payment_status === "paid") return false;
-    const isDead =
-      loaded.session.status === "expired" ||
-      (loaded.session.status === "complete" &&
-        loaded.session.payment_status === "unpaid");
-
-    if (!isDead) return false;
-
-    await finalizeReservationPayment(reservationId, false);
-
-    return true;
-  } catch (error) {
-    console.error("Error failing card payment:", error);
-
+  if (!loaded || loaded.session.payment_status === "paid") return false;
+  if (
+    loaded.session.status !== "expired" &&
+    !(
+      loaded.session.status === "complete" &&
+      loaded.session.payment_status === "unpaid"
+    )
+  )
     return false;
-  }
+
+  return closePendingPayment(reservationId, "failed");
 }
 
-/** Not exported: callers must have checked the payment with Stripe first. */
+async function closePendingPayment(
+  reservationId: number,
+  paymentStatus: "failed" | "cancelled",
+): Promise<boolean> {
+  const closed = await db
+    .update(reservationsTable)
+    .set({ status: "cancelled", paymentStatus, updatedAt: new Date() })
+    .where(
+      and(
+        eq(reservationsTable.id, reservationId),
+        eq(reservationsTable.paymentStatus, "pending"),
+        eq(reservationsTable.status, "pending_payment"),
+      ),
+    )
+    .returning({ id: reservationsTable.id });
+
+  return closed.length > 0;
+}
+
 async function finalizeReservationPayment(
   reservationId: number,
-  success: boolean,
-): Promise<boolean> {
-  try {
-    const reservation = await getReservationWithDetails(reservationId);
+  paymentIntentId: string,
+): Promise<CardPaymentOutcome> {
+  const reservation = await getReservationWithDetails(reservationId);
 
-    if (!reservation) {
-      throw new Error("Reservation not found");
-    }
+  if (!reservation || !reservation.paymentAmount) return "failed";
 
-    if (reservation.paymentStatus === "completed") return true;
+  // Get customer data from Dotypos for accurate billing address
+  let customerData = {
+    firstName: reservation.firstName,
+    lastName: reservation.lastName,
+    email: reservation.email,
+    phone: reservation.phone,
+    address: "Adresa zákazníka",
+    city: "Praha",
+    postalCode: "11000",
+    country: "Česká republika",
+  };
 
-    if (success) {
-      // Only the first of webhook and success page gets the row, so the invoice and the
-      // confirmation e-mail go out once.
-      const confirmed = await db
-        .update(reservationsTable)
-        .set({
-          status: "confirmed",
-          paymentStatus: "completed",
-          paymentCompletedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(reservationsTable.id, reservationId),
-            or(
-              isNull(reservationsTable.paymentStatus),
-              sql`${reservationsTable.paymentStatus} <> 'completed'`,
-            ),
-          ),
-        )
-        .returning({ id: reservationsTable.id });
-
-      if (confirmed.length === 0) return true;
-
-      // Get customer data from Dotypos for accurate billing address
-      let customerData = {
-        firstName: reservation.firstName,
-        lastName: reservation.lastName,
-        email: reservation.email,
-        phone: reservation.phone,
-        address: "Adresa zákazníka",
-        city: "Praha",
-        postalCode: "11000",
-        country: "Česká republika",
-      };
-
-      if (reservation.email) {
-        try {
-          const dotyposCustomer = await dotyposGetCustomerByEmail(
-            reservation.email,
-          );
-
-          if (dotyposCustomer) {
-            customerData = {
-              firstName: dotyposCustomer.firstName || reservation.firstName,
-              lastName: dotyposCustomer.lastName || reservation.lastName,
-              email: reservation.email,
-              phone: dotyposCustomer.phone || reservation.phone,
-              address: dotyposCustomer.addressLine1 || "Adresa zákazníka",
-              city: dotyposCustomer.city || "Praha",
-              postalCode: dotyposCustomer.zip || "11000",
-              country: dotyposCustomer.country || "Česká republika",
-            };
-            console.log(
-              "Using Dotypos customer data for invoice:",
-              customerData,
-            );
-          } else {
-            console.log(
-              "Customer not found in Dotypos, using fallback data for invoice",
-            );
-          }
-        } catch (error) {
-          console.error(
-            "Error fetching customer from Dotypos, using fallback data:",
-            error,
-          );
-        }
-      }
-
-      // Generate invoice only for credit card payments
-      let invoice = null;
-
-      if (reservation.paymentMethod === "credit_card") {
-        invoice = await generateInvoice(
-          reservationId,
-          reservation.class,
-          customerData,
-        );
-
-        // Mark invoice as paid for successful card payments
-        if (invoice) {
-          await db
-            .update(invoicesTable)
-            .set({
-              status: "paid",
-            })
-            .where(eq(invoicesTable.id, invoice.id));
-
-          console.log(
-            `Invoice ${invoice.invoiceNumber} marked as paid for reservation ${reservationId}`,
-          );
-        }
-      }
-
-      // Send confirmation email with customer data from Dotypos
-      await sendConfirmationEmail(
-        reservation.class,
-        customerData,
-        "credit_card",
-        reservationId,
+  if (reservation.email) {
+    try {
+      const dotyposCustomer = await dotyposGetCustomerByEmail(
+        reservation.email,
       );
 
-      return true;
-    } else {
-      // Payment failed; a reservation paid in the meantime stays confirmed.
-      await db
-        .update(reservationsTable)
-        .set({
-          status: "cancelled",
-          paymentStatus: "failed",
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(reservationsTable.id, reservationId),
-            eq(reservationsTable.paymentStatus, "pending"),
-          ),
+      if (dotyposCustomer) {
+        customerData = {
+          firstName: dotyposCustomer.firstName || reservation.firstName,
+          lastName: dotyposCustomer.lastName || reservation.lastName,
+          email: reservation.email,
+          phone: dotyposCustomer.phone || reservation.phone,
+          address: dotyposCustomer.addressLine1 || "Adresa zákazníka",
+          city: dotyposCustomer.city || "Praha",
+          postalCode: dotyposCustomer.zip || "11000",
+          country: dotyposCustomer.country || "Česká republika",
+        };
+      } else {
+        console.log(
+          "Customer not found in Dotypos, using fallback data for invoice",
         );
-
-      return false;
+      }
+    } catch (error) {
+      console.error(
+        "Error fetching customer from Dotypos, using fallback data:",
+        error,
+      );
     }
-  } catch (error) {
-    console.error("Error processing payment result:", error);
-
-    return false;
   }
+
+  const paidClass = {
+    ...reservation.class,
+    classType: {
+      ...reservation.class.classType,
+      price: reservation.paymentAmount / 100,
+    },
+  };
+  const confirmed = await db.transaction(async (tx) => {
+    const rows = await tx
+      .update(reservationsTable)
+      .set({
+        status: "confirmed",
+        paymentStatus: "completed",
+        paymentOperationId: paymentIntentId,
+        paymentCompletedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(reservationsTable.id, reservationId),
+          eq(reservationsTable.paymentStatus, "pending"),
+          eq(reservationsTable.status, "pending_payment"),
+        ),
+      )
+      .returning({ id: reservationsTable.id });
+
+    if (!rows.length) return false;
+
+    await generateInvoice(tx, reservationId, paidClass, customerData);
+
+    return true;
+  });
+
+  if (!confirmed) {
+    const current = await getReservationWithDetails(reservationId);
+
+    return current?.paymentStatus === "completed"
+      ? "already_paid"
+      : "unknown_payment";
+  }
+
+  await sendConfirmationEmail(
+    paidClass,
+    customerData,
+    "credit_card",
+    reservationId,
+  );
+
+  return "paid";
 }
 
-// Generate sequential invoice
 async function generateInvoice(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
   reservationId: number,
   classWithRelations: any,
   userData: any,
-): Promise<Invoice | null> {
-  try {
-    // Get next invoice number
-    const lastInvoice = await db
-      .select({ invoiceNumber: max(invoicesTable.invoiceNumber) })
-      .from(invoicesTable)
-      .then((result) => result[0]);
+): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtext('bebrave.invoiceNumber'))`,
+  );
+  const [lastInvoice] = await tx
+    .select({ invoiceNumber: max(invoicesTable.invoiceNumber) })
+    .from(invoicesTable);
+  const nextInvoiceNumber = (lastInvoice?.invoiceNumber || 0) + 1;
+  const totalAmountInCents = toHalere(classWithRelations.classType.price);
 
-    const nextInvoiceNumber = (lastInvoice?.invoiceNumber || 0) + 1;
+  // Calculate VAT (21% is already included in the total price)
+  const vatRate = 21;
+  const vatMultiplier = 1 + vatRate / 100; // 1.21
+  const amountWithoutVatInCents = Math.round(
+    totalAmountInCents / vatMultiplier,
+  );
+  const vatAmountInCents = totalAmountInCents - amountWithoutVatInCents;
 
-    const totalPriceInCzk = classWithRelations.classType.price;
-    const totalAmountInCents = toHalere(totalPriceInCzk);
+  // Build customer address - include even partial information
+  const addressParts = [];
 
-    // Calculate VAT (21% is already included in the total price)
-    const vatRate = 21;
-    const vatMultiplier = 1 + vatRate / 100; // 1.21
-    const amountWithoutVatInCents = Math.round(
-      totalAmountInCents / vatMultiplier,
-    );
-    const vatAmountInCents = totalAmountInCents - amountWithoutVatInCents;
-
-    // Build customer address - include even partial information
-    const addressParts = [];
-
-    if (userData.address) addressParts.push(userData.address);
-    if (userData.postalCode && userData.city) {
-      addressParts.push(`${userData.postalCode} ${userData.city}`);
-    } else if (userData.city) {
-      addressParts.push(userData.city);
-    }
-    if (userData.country && userData.country !== "Česká republika") {
-      addressParts.push(userData.country);
-    }
-    const customerAddress =
-      addressParts.length > 0 ? addressParts.join(", ") : null;
-
-    // Get class date for DUZP (date of taxable supply)
-    const classDate = new Date(classWithRelations.date);
-
-    // Get payment method from reservation
-    const reservation = await db.query.reservationsTable.findFirst({
-      where: eq(reservationsTable.id, reservationId),
-    });
-
-    const [invoice] = await db
-      .insert(invoicesTable)
-      .values({
-        invoiceNumber: nextInvoiceNumber,
-        reservationId: reservationId,
-        amount: amountWithoutVatInCents, // Amount without VAT
-        vatRate: vatRate,
-        vatAmount: vatAmountInCents,
-        totalAmount: totalAmountInCents, // Total amount including VAT
-        description: `${classWithRelations.classType.name} - ${classWithRelations.trainer.name}`,
-        customerName: `${userData.firstName} ${userData.lastName}`,
-        customerEmail: userData.email,
-        customerPhone: userData.phone,
-        customerAddress: customerAddress,
-        duzp: classDate, // Date of taxable supply (class date)
-        paymentMethod: reservation?.paymentMethod || "osobne",
-        status: "issued",
-      })
-      .returning();
-
-    // Set PDF URL to API endpoint (PDF will be generated on-demand)
-    try {
-      const baseUrl = process.env.VERCEL_URL
-        ? `https://${process.env.VERCEL_URL}`
-        : process.env.NODE_ENV === "development"
-          ? "http://localhost:3000"
-          : "https://bebravestudio.cz";
-
-      const pdfUrl = generateSecureInvoicePdfUrl(
-        baseUrl,
-        invoice.id,
-        invoice.customerEmail || "",
-        invoice.createdAt,
-      );
-
-      // Update invoice with PDF URL
-      await db
-        .update(invoicesTable)
-        .set({
-          pdfUrl: pdfUrl,
-        })
-        .where(eq(invoicesTable.id, invoice.id));
-
-      console.log(`Invoice PDF URL set: ${pdfUrl}`);
-    } catch (pdfError) {
-      console.error("Error setting PDF URL for invoice:", pdfError);
-      // Don't fail the entire invoice creation if URL setting fails
-    }
-
-    return invoice;
-  } catch (error) {
-    console.error("Error generating invoice:", error);
-
-    return null;
+  if (userData.address) addressParts.push(userData.address);
+  if (userData.postalCode && userData.city) {
+    addressParts.push(`${userData.postalCode} ${userData.city}`);
+  } else if (userData.city) {
+    addressParts.push(userData.city);
   }
+  if (userData.country && userData.country !== "Česká republika") {
+    addressParts.push(userData.country);
+  }
+  const customerAddress =
+    addressParts.length > 0 ? addressParts.join(", ") : null;
+
+  // Get class date for DUZP (date of taxable supply)
+  const classDate = new Date(classWithRelations.date);
+
+  const [invoice] = await tx
+    .insert(invoicesTable)
+    .values({
+      invoiceNumber: nextInvoiceNumber,
+      reservationId: reservationId,
+      amount: amountWithoutVatInCents, // Amount without VAT
+      vatRate: vatRate,
+      vatAmount: vatAmountInCents,
+      totalAmount: totalAmountInCents, // Total amount including VAT
+      description: `${classWithRelations.classType.name} - ${classWithRelations.trainer.name}`,
+      customerName: `${userData.firstName} ${userData.lastName}`,
+      customerEmail: userData.email,
+      customerPhone: userData.phone,
+      customerAddress: customerAddress,
+      duzp: classDate, // Date of taxable supply (class date)
+      paymentMethod: "credit_card",
+      status: "paid",
+    })
+    .returning();
+
+  const pdfUrl = generateSecureInvoicePdfUrl(
+    getBaseUrl(),
+    invoice.id,
+    invoice.customerEmail || "",
+    invoice.createdAt,
+  );
+
+  await tx
+    .update(invoicesTable)
+    .set({ pdfUrl })
+    .where(eq(invoicesTable.id, invoice.id));
 }
 
 // Send confirmation email
@@ -1550,50 +1487,36 @@ export async function updateInvoiceStatus(
  */
 export async function cancelReservationPayment(
   reservationId: number,
+  token: string,
 ): Promise<boolean> {
   try {
+    if (!token || !Number.isInteger(reservationId)) return false;
     const reservation = await db.query.reservationsTable.findFirst({
       where: eq(reservationsTable.id, reservationId),
     });
+    const sessionId = reservation?.paymentTransactionId;
 
-    if (
-      !reservation ||
-      reservation.paymentMethod !== "credit_card" ||
-      reservation.paymentStatus !== "pending"
-    ) {
+    if (!sessionId || !isCheckoutSessionId(sessionId)) return false;
+    const loaded = await loadCardSession(reservationId, sessionId);
+
+    if (!loaded || loaded.session.metadata?.cancel_token !== token)
+      return false;
+    const session =
+      loaded.session.status === "open"
+        ? await expireCheckoutSession(sessionId)
+        : loaded.session;
+
+    if (session.payment_status === "paid") {
+      await confirmCardPayment(reservationId, session.id);
+
       return false;
     }
+    if (session.status !== "expired") return false;
+    if (await closePendingPayment(reservationId, "cancelled")) return true;
 
-    if (
-      reservation.paymentTransactionId &&
-      isCheckoutSessionId(reservation.paymentTransactionId)
-    ) {
-      const session = await expireCheckoutSession(
-        reservation.paymentTransactionId,
-      );
+    const current = await getReservationWithDetails(reservationId);
 
-      if (session.payment_status === "paid") {
-        await confirmCardPayment(reservationId, session.id);
-
-        return false;
-      }
-    }
-
-    await db
-      .update(reservationsTable)
-      .set({
-        status: "cancelled",
-        paymentStatus: "cancelled",
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(reservationsTable.id, reservationId),
-          eq(reservationsTable.paymentStatus, "pending"),
-        ),
-      );
-
-    return true;
+    return current?.status === "cancelled";
   } catch (error) {
     console.error("Error cancelling reservation payment:", error);
 

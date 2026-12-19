@@ -255,7 +255,12 @@ export async function POST(
           status: "pending",
           updatedAt: new Date(),
         })
-        .where(eq(paymentRefundsTable.id, refund.id));
+        .where(
+          and(
+            eq(paymentRefundsTable.id, refund.id),
+            ne(paymentRefundsTable.status, "completed"),
+          ),
+        );
     } catch (error) {
       await db
         .update(paymentRefundsTable)
@@ -264,7 +269,12 @@ export async function POST(
           status: "unknown",
           updatedAt: new Date(),
         })
-        .where(eq(paymentRefundsTable.id, refund.id));
+        .where(
+          and(
+            eq(paymentRefundsTable.id, refund.id),
+            ne(paymentRefundsTable.status, "completed"),
+          ),
+        );
 
       throw error;
     }

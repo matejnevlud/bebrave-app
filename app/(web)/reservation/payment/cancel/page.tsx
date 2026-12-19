@@ -15,39 +15,30 @@ import {
 function PaymentCancelContent() {
   const searchParams = useSearchParams();
   const reservationId = searchParams.get("reservationId");
+  const token = searchParams.get("token");
   const [isProcessing, setIsProcessing] = useState(true);
   const [isSuccess, setIsSuccess] = useState(false);
   const [reservationDetails, setReservationDetails] = useState<any>(null);
 
   useEffect(() => {
     const handleCancellation = async () => {
-      if (reservationId) {
-        try {
-          // First get reservation details
-          const details = await getReservationWithDetails(
-            parseInt(reservationId),
-          );
+      try {
+        if (!reservationId || !token) return;
 
-          setReservationDetails(details);
+        const id = Number(reservationId);
+        const success = await cancelReservationPayment(id, token);
 
-          const success = await cancelReservationPayment(
-            parseInt(reservationId),
-          );
-
-          setIsSuccess(success);
-        } catch (error) {
-          console.error("Error cancelling reservation payment:", error);
-          setIsSuccess(false);
-        } finally {
-          setIsProcessing(false);
-        }
-      } else {
+        if (success) setReservationDetails(await getReservationWithDetails(id));
+        setIsSuccess(success);
+      } catch (error) {
+        console.error("Error cancelling reservation payment:", error);
+      } finally {
         setIsProcessing(false);
       }
     };
 
     handleCancellation();
-  }, [reservationId]);
+  }, [reservationId, token]);
 
   if (isProcessing) {
     return (
@@ -59,6 +50,25 @@ function PaymentCancelContent() {
           </CardBody>
         </Card>
       </div>
+    );
+  }
+
+  if (!isSuccess) {
+    return (
+      <Card className="max-w-md mx-auto mt-12">
+        <CardBody className="text-center gap-4">
+          <h1 className="text-xl font-bold">
+            Zrušení platby se nepodařilo ověřit
+          </h1>
+          <p>
+            Pokud jste už zaplatili, zkontrolujte prosím potvrzení v e-mailu.
+            Před další platbou kontaktujte studio.
+          </p>
+          <Link className="underline" href="/">
+            Domů
+          </Link>
+        </CardBody>
+      </Card>
     );
   }
 

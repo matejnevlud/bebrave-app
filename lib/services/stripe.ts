@@ -101,6 +101,7 @@ export interface CheckoutSessionInput {
   customerEmail?: string | null;
   successUrl: string;
   cancelUrl: string;
+  cancelToken: string;
 }
 
 /** Creates a Stripe Checkout Session for one reservation and returns its id and payment page. */
@@ -110,12 +111,15 @@ export async function createCheckoutSession(
   const reservationId = String(input.reservationId);
   const params: StripeParams = {
     mode: "payment",
+    payment_method_types: ["card"],
+    expires_at: Math.floor(Date.now() / 1000) + 35 * 60,
     locale: "cs",
     // Stripe replaces {CHECKOUT_SESSION_ID}; the success page confirms the payment with it.
     success_url: input.successUrl,
     cancel_url: input.cancelUrl,
     client_reference_id: reservationId,
     "metadata[reservation_id]": reservationId,
+    "metadata[cancel_token]": input.cancelToken,
     "payment_intent_data[description]": input.description.slice(0, 500),
     "payment_intent_data[metadata][reservation_id]": reservationId,
     "line_items[0][quantity]": 1,
