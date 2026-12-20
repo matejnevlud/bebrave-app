@@ -21,8 +21,6 @@ export interface InvoiceData {
     city: string;
     postalCode: string;
     country: string;
-    ico: string;
-    dic: string;
     email: string;
     phone: string;
   };
@@ -35,8 +33,6 @@ export class PDFInvoiceService {
     city: "Moravská Ostrava a Přívoz",
     postalCode: "702 00",
     country: "Česká republika",
-    ico: "12345678", // Replace with actual IČO
-    dic: "CZ12345678", // Replace with actual DIČ
     email: "info@bebravestudio.cz",
     phone: "+420 731 906 623",
   };
@@ -103,7 +99,7 @@ export class PDFInvoiceService {
         
         body {
             font-family: Arial, sans-serif;
-            line-height: 1.6;
+            line-height: 1.4;
             color: #333;
             background: white;
         }
@@ -111,7 +107,7 @@ export class PDFInvoiceService {
         .invoice {
             max-width: 800px;
             margin: 0 auto;
-            padding: 20px;
+            padding: 8px;
             background: white;
         }
         
@@ -119,9 +115,9 @@ export class PDFInvoiceService {
             display: flex;
             justify-content: space-between;
             align-items: flex-start;
-            margin-bottom: 40px;
+            margin-bottom: 20px;
             border-bottom: 2px solid #e5e7eb;
-            padding-bottom: 20px;
+            padding-bottom: 12px;
         }
         
         .company-info {
@@ -167,11 +163,12 @@ export class PDFInvoiceService {
         .billing-info {
             display: flex;
             justify-content: space-between;
-            margin-bottom: 40px;
+            margin-bottom: 20px;
         }
         
         .billing-section {
             flex: 1;
+            overflow-wrap: anywhere;
         }
         
         .billing-section h3 {
@@ -188,7 +185,7 @@ export class PDFInvoiceService {
         .billing-details {
             font-size: 14px;
             color: #6b7280;
-            line-height: 1.6;
+            line-height: 1.4;
         }
         
         .billing-details strong {
@@ -199,12 +196,12 @@ export class PDFInvoiceService {
         .items-table {
             width: 100%;
             border-collapse: collapse;
-            margin-bottom: 30px;
+            margin-bottom: 18px;
         }
         
         .items-table th,
         .items-table td {
-            padding: 12px;
+            padding: 8px;
             text-align: left;
             border-bottom: 1px solid #e5e7eb;
         }
@@ -223,6 +220,10 @@ export class PDFInvoiceService {
             text-align: right;
         }
         
+        .total-section, .payment-info, .footer, .items-table tr {
+            break-inside: avoid;
+        }
+
         .total-section {
             margin-left: auto;
             width: 300px;
@@ -233,7 +234,7 @@ export class PDFInvoiceService {
         .total-row {
             display: flex;
             justify-content: space-between;
-            padding: 10px 15px;
+            padding: 7px 12px;
             border-bottom: 1px solid #e5e7eb;
         }
         
@@ -245,8 +246,8 @@ export class PDFInvoiceService {
         }
         
         .footer {
-            margin-top: 40px;
-            padding-top: 20px;
+            margin-top: 16px;
+            padding-top: 10px;
             border-top: 1px solid #e5e7eb;
             font-size: 12px;
             color: #9ca3af;
@@ -254,8 +255,8 @@ export class PDFInvoiceService {
         }
         
         .payment-info {
-            margin-top: 30px;
-            padding: 15px;
+            margin-top: 16px;
+            padding: 10px;
             background-color: #f0f9ff;
             border-left: 4px solid #3b82f6;
         }
@@ -284,8 +285,6 @@ export class PDFInvoiceService {
                     ${companyInfo.address}<br>
                     ${companyInfo.postalCode} ${companyInfo.city}<br>
                     ${companyInfo.country}<br><br>
-                    IČO: ${companyInfo.ico}<br>
-                    DIČ: ${companyInfo.dic}<br>
                     Email: ${companyInfo.email}<br>
                     Tel: ${companyInfo.phone}
                 </div>
