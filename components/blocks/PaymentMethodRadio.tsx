@@ -113,8 +113,6 @@ type PaymentMethodGroupProps = {
   allowQr?: boolean;
   allowOsobne?: boolean;
   availableMethods?: string | null;
-  creditBalance: number | null;
-  price?: number | null;
   value?: string;
   onChange?: (value: string) => void;
 } & RadioGroupProps;
@@ -145,24 +143,6 @@ const PaymentMethodRadioGroup = React.forwardRef<
           label="Platební karta"
           name="paymentMethod"
           value="credit_card"
-        />
-      )}
-
-      {props.availableMethods?.includes("kredit") && (
-        <PaymentMethodItem
-          className="bg-content2 dark:bg-content1"
-          description={
-            props.creditBalance === null
-              ? "Vyplňte svůj email a telefon"
-              : props.creditBalance >= (props.price || 0)
-                ? `Zůstatek (${props.creditBalance} Kč)`
-                : `Nízký zůstatek (${props.creditBalance} Kč)`
-          }
-          icon={<Icon height={30} icon="akar-icons:coin" width={30} />}
-          isDisabled={(props.creditBalance || 0) < (props.price || 0)}
-          label={"Zákaznický kredit"}
-          name="paymentMethod"
-          value="kredit"
         />
       )}
 

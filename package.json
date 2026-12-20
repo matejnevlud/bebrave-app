@@ -27,7 +27,6 @@
         "@react-aria/visually-hidden": "3.8.22",
         "@sentry/nextjs": "^10",
         "@types/puppeteer": "^5.4.7",
-        "axios": "^1.10.0",
         "canvas-confetti": "^1.9.3",
         "clsx": "2.1.1",
         "dotenv": "^16.5.0",

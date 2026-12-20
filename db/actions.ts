@@ -1,9 +1,10 @@
 "use server";
 
+import type { ReservationFormData } from "@/lib/utils/form-storage";
+
 import { randomUUID } from "node:crypto";
 
 import { desc, eq, max, or, sql, and, gte, lt, isNull } from "drizzle-orm";
-import axios from "axios";
 
 import { db } from "@/db";
 import {
@@ -14,6 +15,7 @@ import {
   ClassTypeWithRelations,
   ClassWithRelations,
   reservationsTable,
+  pendingBillingTable,
   Trainer,
   trainersTable,
   TrainerWithRelations,
@@ -37,18 +39,18 @@ import {
   getCheckoutSession,
   isCheckoutSessionId,
   paymentIntentOf,
+  StripeApiError,
   type StripeCheckoutSession,
 } from "@/lib/services/stripe";
+import {
+  parseAllowedPaymentMethods,
+  STRIPE_MIN_CZK,
+} from "@/lib/utils/payment-methods";
 import { toHalere } from "@/lib/utils/money";
 import { PDFInvoiceService } from "@/lib/services/pdf-invoice";
 import { generateSecureInvoicePdfUrl } from "@/lib/invoice-security";
 import { picnicReservationEmail } from "@/db/picnic_reservation_email";
 import { createResendClient } from "@/lib/services/resend";
-
-// Keep inmemory last access token
-const CLOUD_ID = process.env.CLOUD_ID || "";
-const REFRESH_TOKEN = process.env.REFRESH_TOKEN || "";
-var ACCESS_TOKEN: string | PromiseLike<string | null> | null = null;
 
 export async function getTrainers(): Promise<TrainerWithRelations[]> {
   const data = await db.query.trainersTable.findMany({
@@ -615,55 +617,95 @@ function getBaseUrl(): string {
 }
 
 export async function createReservation(
-  classWithRelations: ClassWithRelations,
-  userId?: string,
-  userData?: any,
-): Promise<boolean | string> {
-  if (!userId && !userData) {
-    throw new Error(
-      "Either userId or userData must be provided to create a reservation",
-    );
-  }
-
+  classId: number,
+  expectedPrice: number,
+  userData: ReservationFormData & { voucherCode?: string },
+): Promise<true | string | { error: string }> {
   try {
-    let dotyposUserId = userId ? String(userId) : null;
+    const classFromDb = await db.query.classesTable.findFirst({
+      where: and(eq(classesTable.id, classId), isNull(classesTable.deletedAt)),
+      with: { classType: true, trainer: true },
+    });
 
-    // If userId is not provided, create a new customer in Dotypos
-    if (!dotyposUserId) dotyposUserId = await dotyposCreateCustomer(userData);
+    if (!classFromDb) return { error: "Lekce už není dostupná." };
 
-    const paymentMethod = userData?.paymentMethod || "osobne";
-    const amount = classWithRelations.classType.price;
-    const amountInCents = toHalere(amount);
+    const { price, allowedPaymentMethods } = classFromDb.classType;
+    const methods = parseAllowedPaymentMethods(allowedPaymentMethods);
+    const paymentMethod = userData.paymentMethod;
 
-    // Handle different payment methods
-    if (paymentMethod === "credit_card") {
-      // The price comes from the database, never from the client's copy of the class.
-      const classFromDb = await db.query.classesTable.findFirst({
-        where: eq(classesTable.id, classWithRelations.id),
-        with: { classType: true, trainer: true },
+    if (expectedPrice !== price) {
+      return {
+        error:
+          "Cena lekce se změnila. Obnovte prosím stránku a vyberte lekci znovu.",
+      };
+    }
+    const contact = {
+      firstName: userData.firstName.trim(),
+      lastName: userData.lastName.trim(),
+      email: userData.email.trim(),
+      phone: userData.phone.trim(),
+    };
+
+    if (
+      Object.values(contact).some(
+        (value) => !value || value.length > 255 || /[<>]/.test(value),
+      )
+    ) {
+      return { error: "Zkontrolujte prosím osobní údaje." };
+    }
+
+    const paymentAmount = toHalere(price);
+
+    if (paymentMethod === "credit_card" && methods.allowCreditCard) {
+      if (price < STRIPE_MIN_CZK) {
+        return {
+          error: `Platba kartou je možná od ${STRIPE_MIN_CZK} Kč. Kontaktujte prosím studio.`,
+        };
+      }
+
+      const street = userData.address?.trim();
+      const zip = userData.postalCode?.trim();
+      const city = userData.city?.trim();
+      const country = userData.country?.trim();
+      const address = [
+        street,
+        `${zip} ${city}`,
+        country === "Česká republika" ? null : country,
+      ]
+        .filter(Boolean)
+        .join(", ");
+
+      if (
+        !street ||
+        !zip ||
+        !city ||
+        !country ||
+        address.length > 500 ||
+        /[<>]/.test(address)
+      ) {
+        return { error: "Zkontrolujte prosím fakturační adresu." };
+      }
+
+      const reservation = await db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(reservationsTable)
+          .values({
+            ...contact,
+            classId,
+            status: "pending_payment",
+            paymentMethod,
+            paymentStatus: "pending",
+            paymentAmount,
+            paymentCurrency: "CZK",
+          })
+          .returning({ id: reservationsTable.id });
+
+        await tx
+          .insert(pendingBillingTable)
+          .values({ reservationId: created.id, address });
+
+        return created;
       });
-
-      if (!classFromDb) throw new Error("Class not found");
-
-      const cardAmount = toHalere(classFromDb.classType.price);
-
-      // Create reservation with pending payment status
-      const [reservation] = await db
-        .insert(reservationsTable)
-        .values({
-          classId: classFromDb.id,
-          userId: dotyposUserId,
-          status: "pending_payment",
-          firstName: userData?.firstName,
-          lastName: userData?.lastName,
-          email: userData?.email,
-          phone: userData?.phone,
-          paymentMethod: "credit_card",
-          paymentStatus: "pending",
-          paymentAmount: cardAmount,
-          paymentCurrency: "CZK",
-        })
-        .returning();
 
       const baseUrl = getBaseUrl();
       const cancelToken = randomUUID();
@@ -671,9 +713,9 @@ export async function createReservation(
       try {
         const checkoutSession = await createCheckoutSession({
           reservationId: reservation.id,
-          amount: cardAmount,
+          amount: paymentAmount,
           description: `${classFromDb.classType.name} - ${classFromDb.trainer.name}, ${formatClassDate(classFromDb.date)} ${classFromDb.time}`,
-          customerEmail: userData?.email,
+          customerEmail: contact.email,
           successUrl: `${baseUrl}/reservation/payment/success?reservationId=${reservation.id}&session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${baseUrl}/reservation/payment/cancel?reservationId=${reservation.id}&token=${cancelToken}`,
           cancelToken,
@@ -689,122 +731,96 @@ export async function createReservation(
         await closePendingPayment(reservation.id, "failed");
         throw error;
       }
-    } else if (paymentMethod === "kredit") {
-      if (!dotyposUserId)
-        throw new Error("Nemůžeme získat ID zákazníka v Dotypos");
-      const balance =
-        await dotyposGetCustomerCreditBalanceByUserId(dotyposUserId);
-
-      if (!balance || balance < amount)
-        throw new Error("Nemáte dostatečný kredit pro tuto rezervaci");
-      const paymentResult = await dotyposPayWithCredit(dotyposUserId, amount);
-
-      if (!paymentResult) throw new Error("Nepodařilo se zaplatit rezervaci");
-
-      const reservation = await db
-        .insert(reservationsTable)
-        .values({
-          classId: classWithRelations.id,
-          userId: dotyposUserId,
-          status: "confirmed",
-          firstName: userData?.firstName,
-          lastName: userData?.lastName,
-          email: userData?.email,
-          phone: userData?.phone,
-          paymentMethod: paymentMethod,
-          paymentStatus: "completed",
-          paymentAmount: amountInCents,
-          paymentCurrency: "CZK",
-        })
-        .returning();
-
-      await sendConfirmationEmail(
-        classWithRelations,
-        userData,
-        paymentMethod,
-        reservation[0].id,
-      );
-    } else if (paymentMethod === "voucher") {
-      const voucherCode = userData?.voucherCode;
-
-      if (!voucherCode) {
-        throw new Error("Voucher kód je povinný");
-      }
-
-      const validationResult = await validateVoucherCode(
-        voucherCode,
-        classWithRelations.classTypeId,
-      );
-
-      if (!validationResult.valid || !validationResult.voucher) {
-        throw new Error(validationResult.error || "Neplatný voucher");
-      }
-
-      const reservation = await db
-        .insert(reservationsTable)
-        .values({
-          classId: classWithRelations.id,
-          userId: dotyposUserId,
-          status: "confirmed",
-          firstName: userData?.firstName,
-          lastName: userData?.lastName,
-          email: userData?.email,
-          phone: userData?.phone,
-          paymentMethod: "voucher",
-          paymentStatus: "completed",
-          paymentAmount: 0,
-          paymentCurrency: "CZK",
-          voucherId: validationResult.voucher.id,
-        })
-        .returning();
-
-      await redeemVoucher(validationResult.voucher.id, reservation[0].id);
-
-      await sendConfirmationEmail(
-        classWithRelations,
-        userData,
-        paymentMethod,
-        reservation[0].id,
-      );
-
-      return Promise.resolve(true);
-    } else {
-      const reservation = await db
-        .insert(reservationsTable)
-        .values({
-          classId: classWithRelations.id,
-          userId: dotyposUserId,
-          status: "confirmed",
-          firstName: userData?.firstName,
-          lastName: userData?.lastName,
-          email: userData?.email,
-          phone: userData?.phone,
-          paymentMethod: paymentMethod,
-          paymentStatus: paymentMethod === "osobne" ? "pending" : "completed",
-          paymentAmount: amountInCents,
-          paymentCurrency: "CZK",
-        })
-        .returning();
-
-      await sendConfirmationEmail(
-        classWithRelations,
-        userData,
-        paymentMethod,
-        reservation[0].id,
-      );
-
-      return Promise.resolve(true);
     }
-  } catch (error) {
-    console.error("Error creating reservation:", error);
 
-    return Promise.reject(
-      "Došlo k chybě při vytváření rezervace. Zkuste to prosím znovu později.",
+    if (paymentMethod === "voucher" && userData.voucherCode) {
+      const validation = await validateVoucherCode(
+        userData.voucherCode,
+        classFromDb.classTypeId,
+      );
+      const voucher = validation.voucher;
+
+      if (!validation.valid || !voucher) {
+        return { error: validation.error || "Neplatný voucher." };
+      }
+      const reservation = await db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(reservationsTable)
+          .values({
+            ...contact,
+            classId,
+            paymentMethod,
+            status: "confirmed",
+            paymentStatus: "completed",
+            paymentAmount: 0,
+            voucherId: voucher.id,
+          })
+          .returning({ id: reservationsTable.id });
+        const [used] = await tx
+          .update(vouchersTable)
+          .set({
+            status: "used",
+            usedAt: new Date(),
+            reservationId: created.id,
+          })
+          .where(
+            and(
+              eq(vouchersTable.id, voucher.id),
+              eq(vouchersTable.status, "available"),
+            ),
+          )
+          .returning({ id: vouchersTable.id });
+
+        if (!used) throw new Error("Voucher already used");
+
+        return created;
+      });
+
+      await sendConfirmationEmail(
+        classFromDb,
+        contact,
+        paymentMethod,
+        reservation.id,
+      );
+
+      return true;
+    }
+
+    if (paymentMethod !== "osobne" || !methods.allowOnsite) {
+      return { error: "Zvolte prosím dostupný způsob platby." };
+    }
+    const [reservation] = await db
+      .insert(reservationsTable)
+      .values({
+        ...contact,
+        classId,
+        paymentMethod,
+        status: "confirmed",
+        paymentStatus: "pending",
+        paymentAmount,
+      })
+      .returning({ id: reservationsTable.id });
+
+    await sendConfirmationEmail(
+      classFromDb,
+      contact,
+      paymentMethod,
+      reservation.id,
     );
-  }
 
-  // Default return if no conditions match
-  return Promise.resolve(true);
+    return true;
+  } catch (error) {
+    console.error("Error creating reservation:", {
+      classId,
+      reason: error instanceof Error ? error.name : "Unknown error",
+      status: error instanceof StripeApiError ? error.status : undefined,
+      code: error instanceof StripeApiError ? error.code : undefined,
+    });
+
+    return {
+      error: "Rezervaci se nepodařilo odeslat. Zkuste to prosím znovu později.",
+    };
+  }
 }
 
 // Process payment result and finalize reservation
@@ -936,19 +952,27 @@ async function closePendingPayment(
   reservationId: number,
   paymentStatus: "failed" | "cancelled",
 ): Promise<boolean> {
-  const closed = await db
-    .update(reservationsTable)
-    .set({ status: "cancelled", paymentStatus, updatedAt: new Date() })
-    .where(
-      and(
-        eq(reservationsTable.id, reservationId),
-        eq(reservationsTable.paymentStatus, "pending"),
-        eq(reservationsTable.status, "pending_payment"),
-      ),
-    )
-    .returning({ id: reservationsTable.id });
+  return db.transaction(async (tx) => {
+    const closed = await tx
+      .update(reservationsTable)
+      .set({ status: "cancelled", paymentStatus, updatedAt: new Date() })
+      .where(
+        and(
+          eq(reservationsTable.id, reservationId),
+          eq(reservationsTable.paymentStatus, "pending"),
+          eq(reservationsTable.status, "pending_payment"),
+        ),
+      )
+      .returning({ id: reservationsTable.id });
 
-  return closed.length > 0;
+    if (!closed.length) return false;
+
+    await tx
+      .delete(pendingBillingTable)
+      .where(eq(pendingBillingTable.reservationId, reservationId));
+
+    return true;
+  });
 }
 
 async function finalizeReservationPayment(
@@ -958,48 +982,6 @@ async function finalizeReservationPayment(
   const reservation = await getReservationWithDetails(reservationId);
 
   if (!reservation || !reservation.paymentAmount) return "failed";
-
-  // Get customer data from Dotypos for accurate billing address
-  let customerData = {
-    firstName: reservation.firstName,
-    lastName: reservation.lastName,
-    email: reservation.email,
-    phone: reservation.phone,
-    address: "Adresa zákazníka",
-    city: "Praha",
-    postalCode: "11000",
-    country: "Česká republika",
-  };
-
-  if (reservation.email) {
-    try {
-      const dotyposCustomer = await dotyposGetCustomerByEmail(
-        reservation.email,
-      );
-
-      if (dotyposCustomer) {
-        customerData = {
-          firstName: dotyposCustomer.firstName || reservation.firstName,
-          lastName: dotyposCustomer.lastName || reservation.lastName,
-          email: reservation.email,
-          phone: dotyposCustomer.phone || reservation.phone,
-          address: dotyposCustomer.addressLine1 || "Adresa zákazníka",
-          city: dotyposCustomer.city || "Praha",
-          postalCode: dotyposCustomer.zip || "11000",
-          country: dotyposCustomer.country || "Česká republika",
-        };
-      } else {
-        console.log(
-          "Customer not found in Dotypos, using fallback data for invoice",
-        );
-      }
-    } catch (error) {
-      console.error(
-        "Error fetching customer from Dotypos, using fallback data:",
-        error,
-      );
-    }
-  }
 
   const paidClass = {
     ...reservation.class,
@@ -1029,7 +1011,18 @@ async function finalizeReservationPayment(
 
     if (!rows.length) return false;
 
-    await generateInvoice(tx, reservationId, paidClass, customerData);
+    const [billing] = await tx
+      .delete(pendingBillingTable)
+      .where(eq(pendingBillingTable.reservationId, reservationId))
+      .returning({ address: pendingBillingTable.address });
+
+    await generateInvoice(
+      tx,
+      reservationId,
+      paidClass,
+      reservation,
+      billing?.address ?? null,
+    );
 
     return true;
   });
@@ -1044,7 +1037,7 @@ async function finalizeReservationPayment(
 
   await sendConfirmationEmail(
     paidClass,
-    customerData,
+    reservation,
     "credit_card",
     reservationId,
   );
@@ -1056,7 +1049,8 @@ async function generateInvoice(
   tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
   reservationId: number,
   classWithRelations: any,
-  userData: any,
+  userData: typeof reservationsTable.$inferSelect,
+  customerAddress: string | null,
 ): Promise<void> {
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtext('bebrave.invoiceNumber'))`,
@@ -1074,21 +1068,6 @@ async function generateInvoice(
     totalAmountInCents / vatMultiplier,
   );
   const vatAmountInCents = totalAmountInCents - amountWithoutVatInCents;
-
-  // Build customer address - include even partial information
-  const addressParts = [];
-
-  if (userData.address) addressParts.push(userData.address);
-  if (userData.postalCode && userData.city) {
-    addressParts.push(`${userData.postalCode} ${userData.city}`);
-  } else if (userData.city) {
-    addressParts.push(userData.city);
-  }
-  if (userData.country && userData.country !== "Česká republika") {
-    addressParts.push(userData.country);
-  }
-  const customerAddress =
-    addressParts.length > 0 ? addressParts.join(", ") : null;
 
   // Get class date for DUZP (date of taxable supply)
   const classDate = new Date(classWithRelations.date);
@@ -1226,8 +1205,7 @@ async function sendConfirmationEmail(
     // Add invoice URL placeholder (will be replaced below if invoice exists)
     let invoiceUrlText = "";
 
-    const shouldIncludeInvoice =
-      paymentMethod !== "voucher" && paymentMethod !== "kredit";
+    const shouldIncludeInvoice = paymentMethod === "credit_card";
 
     if (reservationId && shouldIncludeInvoice) {
       // Get invoice to show invoice number and create link
@@ -1543,314 +1521,6 @@ export async function cancelReservation(
 
     return false;
   }
-}
-
-async function getNewAccessToken(): Promise<string | null> {
-  if (!REFRESH_TOKEN) {
-    console.error("No refresh token provided");
-
-    return null;
-  }
-
-  const response = await axios({
-    method: "POST",
-    url: "https://api.dotykacka.cz/v2/signin/token",
-    headers: {
-      "Content-Type": "application/json; charset=UTF-8",
-      Accept: "application/json; charset=UTF-8",
-      Authorization: `User ${REFRESH_TOKEN}`,
-    },
-    data: {
-      _cloudId: CLOUD_ID,
-    },
-  });
-
-  ACCESS_TOKEN = response.data?.accessToken;
-
-  return ACCESS_TOKEN;
-}
-
-async function dotyposGetCustomerByEmail(email: string): Promise<any | null> {
-  ACCESS_TOKEN = await getNewAccessToken();
-  if (!ACCESS_TOKEN) {
-    throw new Error("No access token available");
-  }
-
-  try {
-    const response = await axios({
-      method: "GET",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers`,
-      params: {
-        filter: `email|like|${email}`,
-      },
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-    });
-
-    if (response.data?.totalItemsCount > 0) {
-      return response.data.data[0];
-    }
-
-    return null;
-  } catch (error) {
-    console.error("Error fetching customer from Dotypos:", error);
-
-    return null;
-  }
-}
-
-export async function dotyposGetCustomerCreditBalanceByEmailAndPhone(
-  email: string,
-  phone: string,
-): Promise<any | null> {
-  ACCESS_TOKEN = await getNewAccessToken();
-  if (!ACCESS_TOKEN) {
-    throw new Error("No access token available");
-  }
-
-  let customer = null;
-  let balance = null;
-
-  try {
-    const response1 = await axios({
-      method: "GET",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers`,
-      params: {
-        filter: `email|like|${email};phone|like|${phone}`,
-      },
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-    });
-
-    if (response1.data?.totalItemsCount != 1)
-      return { customer: null, balance: null };
-
-    customer = response1.data.data[0];
-
-    // double check if emails match
-    if (customer.email != email) return { customer: null, balance: null };
-    if (phone.length < 9) return { customer: null, balance: null };
-  } catch (error) {
-    if (
-      axios.isAxiosError(error) &&
-      (error.response?.status == 404 || error.response?.status == 400)
-    ) {
-      console.log(`Customer not found for email: ${email} and phone: ${phone}`);
-    } else {
-      console.error(`Error fetching customer account from Dotypos:`, error);
-    }
-
-    return { customer: null, balance: null };
-  }
-
-  try {
-    const customerId = customer.id;
-
-    const response2 = await axios({
-      method: "GET",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers/${customerId}/accounts/default`,
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-    });
-
-    const balance = parseFloat(response2.data.balance);
-
-    return { customer, balance };
-  } catch (error) {
-    if (
-      axios.isAxiosError(error) &&
-      (error.response?.status == 404 || error.response?.status == 400)
-    ) {
-      console.log(
-        `Customer credit account not found for email: ${email} and phone: ${phone}`,
-      );
-    } else {
-      console.error(`Error fetching customer account from Dotypos:`, error);
-    }
-
-    return { customer, balance: null };
-  }
-}
-
-async function dotyposGetCustomerCreditBalanceByUserId(
-  customerId: string,
-): Promise<any | null> {
-  ACCESS_TOKEN = await getNewAccessToken();
-  if (!ACCESS_TOKEN) {
-    throw new Error("No access token available");
-  }
-
-  try {
-    const response2 = await axios({
-      method: "GET",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers/${customerId}/accounts/default`,
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-    });
-
-    const balance = parseFloat(response2.data.balance);
-
-    return balance;
-  } catch (error) {
-    console.error("Error fetching customer account from Dotypos:", error);
-
-    return null;
-  }
-}
-async function dotyposPayWithCredit(
-  customerId: string,
-  amount: number,
-): Promise<boolean> {
-  ACCESS_TOKEN = await getNewAccessToken();
-  if (!ACCESS_TOKEN) {
-    throw new Error("No access token available");
-  }
-
-  try {
-    const response2 = await axios({
-      method: "POST",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers/${customerId}/accounts/default`,
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-      data: {
-        amount,
-        currency: "CZK",
-        note: "Platba kreditem z rezervačního systému",
-        source: "bebravestudio.cz",
-        type: "payment",
-      },
-    });
-
-    return !!response2.data.id;
-  } catch (error) {
-    console.error("Error fetching customer account from Dotypos:", error);
-
-    return false;
-  }
-}
-
-async function dotyposCreateCustomer(userData: any): Promise<string | null> {
-  ACCESS_TOKEN = await getNewAccessToken();
-
-  if (!ACCESS_TOKEN) {
-    throw new Error("No access token available");
-  }
-
-  console.log("Creating customer in Dotypos with data:", userData);
-  console.log(`email|like|${userData.email}`);
-  console.log(`CLOUD_ID: ${CLOUD_ID}`);
-  console.log(`Bearer ${ACCESS_TOKEN}`);
-
-  try {
-    const response = await axios({
-      method: "GET",
-      url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers`,
-      params: {
-        filter: `email|like|${userData.email}`,
-      },
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        Accept: "application/json; charset=UTF-8",
-        Authorization: `Bearer ${ACCESS_TOKEN}`,
-      },
-    });
-
-    console.log("Response from Dotypos:", response.data);
-
-    if (response.data?.totalItemsCount > 0) {
-      // Customer already exists, update their data except for email
-      const existingCustomer = response.data.data[0];
-
-      console.log("ętag " + response.headers["etag"]);
-      console.log(existingCustomer);
-      const updateResponse = await axios({
-        method: "PATCH",
-        url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers/${existingCustomer.id}`,
-        headers: {
-          "Content-Type": "application/json; charset=UTF-8",
-          Accept: "application/json; charset=UTF-8",
-          Authorization: `Bearer ${ACCESS_TOKEN}`,
-          "If-Match": response.headers["etag"],
-        },
-        data: {
-          addressLine1: userData.address || "",
-          city: userData.city || "",
-          zip: userData.postalCode || "",
-        },
-      });
-
-      console.log("Updated existing customer:", updateResponse.data);
-
-      return existingCustomer?.id || null;
-    }
-  } catch (error) {
-    // if response 404, then the customer does not exist
-    if (axios.isAxiosError(error) && error.response?.status === 404) {
-      // Create a new customer
-      const createResponse = await axios({
-        method: "POST",
-        url: `https://api.dotykacka.cz/v2/clouds/${CLOUD_ID}/customers`,
-        headers: {
-          "Content-Type": "application/json; charset=UTF-8",
-          Accept: "application/json; charset=UTF-8",
-          Authorization: `Bearer ${ACCESS_TOKEN}`,
-        },
-        data: [
-          {
-            _cloudId: CLOUD_ID,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            phone: String(userData.phone),
-            email: userData.email,
-
-            //"externalId": "",
-            internalNote: "",
-
-            addressLine1: userData.address || "",
-            city: userData.city || "",
-            //"country": userData.country || "Česká republika",
-            zip: userData.postalCode || "",
-
-            barcode: "",
-            companyId: "",
-            companyName: "",
-            deleted: false,
-            display: true,
-            headerPrint: "",
-            hexColor: "#000000",
-            points: 0,
-            tags: [],
-            vatId: "",
-            flags: "0",
-          },
-        ],
-      });
-
-      return createResponse.data[0]?.id || null;
-    } else {
-      console.error("Error fetching customer:", error);
-      throw new Error(
-        "Nastala se chyba při vytváření zákazníka v Dotykačce. Zkuste to prosím znovu později.",
-      );
-    }
-  }
-
-  return null;
 }
 
 interface MonthlyInvoiceSummaryData {
@@ -2322,28 +1992,6 @@ export async function validateVoucherCode(
     console.error("Error validating voucher:", error);
 
     return { valid: false, error: "Chyba při ověřování voucheru" };
-  }
-}
-
-export async function redeemVoucher(
-  voucherId: number,
-  reservationId: number,
-): Promise<boolean> {
-  try {
-    const result = await db
-      .update(vouchersTable)
-      .set({
-        status: "used",
-        usedAt: new Date(),
-        reservationId,
-      })
-      .where(eq(vouchersTable.id, voucherId));
-
-    return true;
-  } catch (error) {
-    console.error("Error redeeming voucher:", error);
-
-    return false;
   }
 }
 

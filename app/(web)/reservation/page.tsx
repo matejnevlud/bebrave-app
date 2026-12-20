@@ -34,12 +34,15 @@ import {
 import HorizontalSteps from "@/components/blocks/HorizontalSteps";
 import {
   createReservation,
-  dotyposGetCustomerCreditBalanceByEmailAndPhone,
   getClasses,
   getClassTypes,
   getTrainers,
   validateVoucherCode,
 } from "@/db/actions";
+import {
+  parseAllowedPaymentMethods,
+  STRIPE_MIN_CZK,
+} from "@/lib/utils/payment-methods";
 import { FormStorage, ReservationFormData } from "@/lib/utils/form-storage";
 
 function ReservationPage() {
@@ -68,10 +71,6 @@ function ReservationPage() {
         getClassTypes(),
         getClasses(),
       ]);
-
-      console.log(t);
-      console.log(c);
-      console.log(ct);
 
       setTrainers(t);
       setClassTypes(ct);
@@ -106,7 +105,6 @@ function ReservationPage() {
     if (classId && classes.length > 0) {
       const selectedClass = classes.find((c) => c.id.toString() === classId);
 
-      console.log("Selected class from query params:", selectedClass);
       if (selectedClass) {
         if (hasClassFreeSpot(selectedClass as ClassWithRelations)) {
           setSelectedClass(selectedClass as ClassWithRelations);
@@ -263,39 +261,24 @@ function ReservationPage() {
     );
 
   function hasClassFreeSpot(c: ClassWithRelations) {
-    // Check if the class has any reservations
-    if (!c.reservations || c.reservations.length === 0) {
-      return true; // No reservations means free spot
-    }
-
-    return c.reservations.length < c.capacity;
+    return (
+      c.reservations.filter((r) => r.status !== "cancelled").length < c.capacity
+    );
   }
 
-  // Payment method configuration based on class type
-  const [allowQr, setAllowQr] = useState<boolean>(false);
-  const [disableOnsite, setDisableOnsite] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (!selectedClass) return;
-
-    const email = formData.email.trim();
-    const phone = formData.phone.replace(/\D/g, "");
-
-    if (!email.includes("@") || phone.length < 9) return;
-
-    dotyposGetCustomerCreditBalanceByEmailAndPhone(email, phone)
-      .then((data) => {
-        setCreditBalance(data.balance);
-        setHasFreeEntry(data.customer?._discountGroupId === "1772210398527043");
-        console.log("customer from useEffect", data.customer);
-        console.log("balance from useEffect", data.balance);
-      })
-      .catch((error) => {
-        console.error("Error loading customer credit:", error);
-        setCreditBalance(null);
-        setHasFreeEntry(false);
-      });
-  }, [selectedClass]);
+  const methods = parseAllowedPaymentMethods(
+    selectedClass?.classType.allowedPaymentMethods ?? null,
+  );
+  const allowCard =
+    methods.allowCreditCard &&
+    (selectedClass?.classType.price ?? 0) >= STRIPE_MIN_CZK;
+  const paymentMethod = isVoucherValid
+    ? "voucher"
+    : methods.allowOnsite && (formData.paymentMethod === "osobne" || !allowCard)
+      ? "osobne"
+      : allowCard
+        ? "credit_card"
+        : null;
 
   // Handle form field changes and save to localStorage
   const handleFormFieldChange = (
@@ -306,39 +289,6 @@ function ReservationPage() {
 
     setFormData(newFormData);
     FormStorage.saveFormData(newFormData);
-
-    if (field === "email" || field === "phone") {
-      handleEmailPhoneChangeForCreditCustomer(newFormData);
-    }
-  };
-
-  const [creditBalance, setCreditBalance] = useState<number | null>(null);
-  const [hasFreeEntry, setHasFreeEntry] = useState<boolean>(false);
-
-  const handleEmailPhoneChangeForCreditCustomer = async (
-    newFormData: ReservationFormData,
-  ) => {
-    const phone = newFormData.phone.replace(/\D/g, "");
-    const email = newFormData.email.trim();
-
-    if (!email.includes("@") || phone.length < 9) {
-      setCreditBalance(null);
-      setHasFreeEntry(false);
-
-      return;
-    }
-
-    // Step 1. get customer by phone and email from dotypos
-    // Step 2. get customer account to dertermine amount of credits available
-    const data = await dotyposGetCustomerCreditBalanceByEmailAndPhone(
-      email,
-      phone,
-    );
-
-    console.log("customer", data.customer);
-    console.log("balance", data.balance);
-    setCreditBalance(data.balance);
-    setHasFreeEntry(data?.customer?._discountGroupId === "1772210398527043");
   };
 
   async function handleVoucherCheck() {
@@ -367,31 +317,24 @@ function ReservationPage() {
     }
   }
 
-  async function handleReservationSubmit(event: any) {
+  async function handleReservationSubmit(
+    event: React.FormEvent<HTMLFormElement>,
+  ) {
     event.preventDefault();
 
-    const form = event.currentTarget;
-
-    console.log(Object.fromEntries(new FormData(form)));
+    if (!selectedClass || !paymentMethod || isSubmitting) return;
 
     setIsSubmitting(true);
 
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-
-      let userData = Object.fromEntries(new FormData(form)) as any;
-
-      if (isVoucherValid) {
-        userData.paymentMethod = "voucher";
-        userData.voucherCode = voucherCode;
-      }
-
-      console.log("userData", userData);
-
       const response = await createReservation(
-        selectedClass as ClassWithRelations,
-        undefined,
-        userData,
+        selectedClass.id,
+        selectedClass.classType.price,
+        {
+          ...formData,
+          paymentMethod,
+          voucherCode: isVoucherValid ? voucherCode : undefined,
+        },
       );
 
       if (typeof response === "string") {
@@ -400,10 +343,10 @@ function ReservationPage() {
         setIsFormSubmitted(true);
         confetti({
           particleCount: 200,
-          startVelocity: 60,
+          spread: 60,
         });
       } else {
-        alert("Chyba při vytváření rezervace. Zkuste to prosím znovu.");
+        alert(response.error);
       }
     } catch (error) {
       console.error("Error submitting reservation form:", error);
@@ -938,27 +881,20 @@ function ReservationPage() {
               <span className="relative text-foreground-500 pt-6">
                 Platební metoda
               </span>
-              {hasFreeEntry || isVoucherValid ? (
-                <div key={"green"} className="w-full flex items-center">
-                  <Alert
-                    color={"success"}
-                    title="Vstup na tuto lekci máte zdarma."
-                  />
-                  <input
-                    name="paymentMethod"
-                    type="hidden"
-                    value={isVoucherValid ? "voucher" : "free"}
-                  />
-                </div>
-              ) : (
+              {isVoucherValid ? (
+                <Alert
+                  color="success"
+                  title="Vstup na tuto lekci máte zdarma."
+                />
+              ) : paymentMethod ? (
                 <PaymentMethodRadioGroup
-                  availableMethods={
-                    selectedClass?.classType?.allowedPaymentMethods
-                  }
-                  creditBalance={creditBalance}
-                  defaultValue={disableOnsite ? "credit_card" : null}
-                  price={selectedClass?.classType?.price}
-                  value={disableOnsite ? "credit_card" : formData.paymentMethod}
+                  availableMethods={[
+                    allowCard && "credit_card",
+                    methods.allowOnsite && "osobne",
+                  ]
+                    .filter(Boolean)
+                    .join(",")}
+                  value={paymentMethod}
                   onChange={(value) =>
                     handleFormFieldChange(
                       "paymentMethod",
@@ -966,60 +902,78 @@ function ReservationPage() {
                     )
                   }
                 />
+              ) : (
+                <Alert
+                  color="warning"
+                  title={
+                    methods.allowCreditCard
+                      ? `Platba kartou je možná od ${STRIPE_MIN_CZK} Kč. Pro rezervaci prosím kontaktujte studio.`
+                      : "Pro rezervaci prosím kontaktujte studio."
+                  }
+                />
               )}
 
-              <span className="relative text-foreground-500 pt-6">
-                Fakturační adresa
-              </span>
-              <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
-                <Input
-                  isRequired
-                  label="Ulice a číslo popisné"
-                  labelPlacement="outside"
-                  name="address"
-                  placeholder="Hlavní 123"
-                  value={formData.address}
-                  onChange={(e) =>
-                    handleFormFieldChange("address", e.target.value)
-                  }
-                />
-                <Input
-                  isRequired
-                  label="Město"
-                  labelPlacement="outside"
-                  name="city"
-                  placeholder="Praha"
-                  value={formData.city}
-                  onChange={(e) =>
-                    handleFormFieldChange("city", e.target.value)
-                  }
-                />
-                <Input
-                  isRequired
-                  label="PSČ"
-                  labelPlacement="outside"
-                  name="postalCode"
-                  placeholder="11000"
-                  value={formData.postalCode}
-                  onChange={(e) =>
-                    handleFormFieldChange("postalCode", e.target.value)
-                  }
-                />
-                <Input
-                  isRequired
-                  label="Země"
-                  labelPlacement="outside"
-                  name="country"
-                  placeholder="Česká republika"
-                  value={formData.country}
-                  onChange={(e) =>
-                    handleFormFieldChange("country", e.target.value)
-                  }
-                />
-              </div>
+              {paymentMethod === "credit_card" && (
+                <>
+                  <span className="relative text-foreground-500 pt-6">
+                    Fakturační adresa
+                  </span>
+                  <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
+                    <Input
+                      isRequired
+                      label="Ulice a číslo popisné"
+                      labelPlacement="outside"
+                      name="address"
+                      placeholder="Hlavní 123"
+                      value={formData.address}
+                      onChange={(e) =>
+                        handleFormFieldChange("address", e.target.value)
+                      }
+                    />
+                    <Input
+                      isRequired
+                      label="Město"
+                      labelPlacement="outside"
+                      name="city"
+                      placeholder="Praha"
+                      value={formData.city}
+                      onChange={(e) =>
+                        handleFormFieldChange("city", e.target.value)
+                      }
+                    />
+                    <Input
+                      isRequired
+                      label="PSČ"
+                      labelPlacement="outside"
+                      name="postalCode"
+                      placeholder="11000"
+                      value={formData.postalCode}
+                      onChange={(e) =>
+                        handleFormFieldChange("postalCode", e.target.value)
+                      }
+                    />
+                    <Input
+                      isRequired
+                      label="Země"
+                      labelPlacement="outside"
+                      name="country"
+                      placeholder="Česká republika"
+                      value={formData.country}
+                      onChange={(e) =>
+                        handleFormFieldChange("country", e.target.value)
+                      }
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="pt-6 flex w-full justify-end gap-2">
-                <Button color="primary" isLoading={isSubmitting} type="submit">
+                <Button
+                  color="primary"
+                  isDisabled={!paymentMethod}
+                  isLoading={isSubmitting}
+                  type="submit"
+                >
                   Odeslat rezervaci
                 </Button>
               </div>

@@ -177,6 +177,13 @@ export const reservationsTable = pgTable("reservations", {
   voucherId: integer(),
   ...timestamps,
 });
+export const pendingBillingTable = pgTable("pending_billing", {
+  reservationId: integer()
+    .primaryKey()
+    .references(() => reservationsTable.id, { onDelete: "cascade" }),
+  address: varchar({ length: 500 }).notNull(),
+});
+
 export const reservationsRelations = relations(
   reservationsTable,
   ({ many, one }) => ({

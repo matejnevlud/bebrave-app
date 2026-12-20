@@ -42,6 +42,7 @@ import {
   updateClassType,
 } from "@/db/actions";
 import {
+  STRIPE_MIN_CZK,
   parseAllowedPaymentMethods,
   createAllowedPaymentMethodsString,
 } from "@/lib/utils/payment-methods";
@@ -336,7 +337,6 @@ export default function LekcePage() {
         allowCreditCard: data.allowCreditCard === "on",
         allowQr: data.allowQr === "on",
         allowOnsite: data.allowOnsite === "on",
-        allowCredit: data.allowCredit === "on",
       };
       const allowedPaymentMethods =
         createAllowedPaymentMethodsString(paymentMethods);
@@ -443,7 +443,6 @@ export default function LekcePage() {
         allowCreditCard: data.allowCreditCard === "on",
         allowQr: data.allowQr === "on",
         allowOnsite: data.allowOnsite === "on",
-        allowCredit: data.allowCredit === "on",
       };
       const allowedPaymentMethods =
         createAllowedPaymentMethodsString(paymentMethods);
@@ -716,9 +715,10 @@ export default function LekcePage() {
           </Select>
 
           <div className="space-y-2">
-            <label className="text-sm font-medium">
-              Povolené platební metody
-            </label>
+            <p className="text-sm font-medium">Povolené platební metody</p>
+            <p className="text-xs text-default-500">
+              Kartou lze platit od {STRIPE_MIN_CZK} Kč.
+            </p>
             <div className="grid grid-cols-2 gap-2">
               <label className="flex items-center space-x-2">
                 <input
@@ -747,15 +747,6 @@ export default function LekcePage() {
                   type="checkbox"
                 />
                 <span className="text-sm">Na místě</span>
-              </label>
-              <label className="flex items-center space-x-2">
-                <input
-                  className="rounded"
-                  defaultChecked={true}
-                  name="allowCredit"
-                  type="checkbox"
-                />
-                <span className="text-sm">Zákaznický kredit</span>
               </label>
             </div>
           </div>
@@ -869,9 +860,12 @@ export default function LekcePage() {
 
                   <div className="space-y-2 col-span-full flex gap-4">
                     <div className="">
-                      <label className="text-sm font-medium">
+                      <p className="text-sm font-medium">
                         Povolené platební metody
-                      </label>
+                      </p>
+                      <p className="text-xs text-default-500">
+                        Kartou lze platit od {STRIPE_MIN_CZK} Kč.
+                      </p>
                       <div className="grid grid-cols-2 gap-2">
                         {(() => {
                           const paymentConfig =
@@ -883,7 +877,6 @@ export default function LekcePage() {
                                   allowCreditCard: true,
                                   allowQr: true,
                                   allowOnsite: true,
-                                  allowCredit: false,
                                 };
 
                           return (
@@ -917,17 +910,6 @@ export default function LekcePage() {
                                   type="checkbox"
                                 />
                                 <span className="text-sm">Na místě</span>
-                              </label>
-                              <label className="flex items-center space-x-2">
-                                <input
-                                  className="rounded"
-                                  defaultChecked={paymentConfig.allowCredit}
-                                  name="allowCredit"
-                                  type="checkbox"
-                                />
-                                <span className="text-sm">
-                                  Zákaznický kredit
-                                </span>
                               </label>
                             </>
                           );
