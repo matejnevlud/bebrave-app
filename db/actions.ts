@@ -4,7 +4,18 @@ import type { ReservationFormData } from "@/lib/utils/form-storage";
 
 import { randomUUID } from "node:crypto";
 
-import { desc, eq, max, or, sql, and, gte, lt, isNull } from "drizzle-orm";
+import {
+  desc,
+  eq,
+  max,
+  or,
+  sql,
+  and,
+  gte,
+  lt,
+  isNull,
+  inArray,
+} from "drizzle-orm";
 
 import { db } from "@/db";
 import {
@@ -16,6 +27,7 @@ import {
   ClassWithRelations,
   reservationsTable,
   pendingBillingTable,
+  stripePayoutReportsTable,
   Trainer,
   trainersTable,
   TrainerWithRelations,
@@ -37,6 +49,9 @@ import {
   createCheckoutSession,
   expireCheckoutSession,
   getCheckoutSession,
+  getStripePayout,
+  getPayoutTransactions,
+  verifyStripeSignature,
   isCheckoutSessionId,
   paymentIntentOf,
   StripeApiError,
@@ -50,6 +65,10 @@ import { toHalere } from "@/lib/utils/money";
 import { PDFInvoiceService } from "@/lib/services/pdf-invoice";
 import { generateSecureInvoicePdfUrl } from "@/lib/invoice-security";
 import { picnicReservationEmail } from "@/db/picnic_reservation_email";
+import {
+  emailPayoutReport,
+  paymentIdForTransaction,
+} from "@/lib/services/payout-report";
 import { createResendClient } from "@/lib/services/resend";
 
 export async function getTrainers(): Promise<TrainerWithRelations[]> {
@@ -1360,7 +1379,23 @@ export async function getInvoices(
   try {
     const offset = (page - 1) * limit;
 
+    const term = filter?.trim();
+    const where = term
+      ? or(
+          sql`strpos(${invoicesTable.invoiceNumber}::text, ${term}) > 0`,
+          sql`strpos(lower(${invoicesTable.customerName}), lower(${term})) > 0`,
+          sql`strpos(lower(${invoicesTable.customerEmail}), lower(${term})) > 0`,
+          inArray(
+            invoicesTable.reservationId,
+            db
+              .select({ id: reservationsTable.id })
+              .from(reservationsTable)
+              .where(eq(reservationsTable.paymentOperationId, term)),
+          ),
+        )
+      : undefined;
     const invoices = await db.query.invoicesTable.findMany({
+      where,
       with: {
         reservation: {
           with: {
@@ -1381,26 +1416,10 @@ export async function getInvoices(
     // Get total count for pagination
     const totalResult = await db
       .select({ count: sql`count(*)` })
-      .from(invoicesTable);
+      .from(invoicesTable)
+      .where(where);
 
-    const total = parseInt(totalResult[0].count as string);
-
-    // Apply client-side filtering if needed
-    let filteredInvoices = invoices;
-
-    if (filter) {
-      filteredInvoices = invoices.filter(
-        (invoice) =>
-          invoice.invoiceNumber.toString().includes(filter) ||
-          invoice.customerName?.toLowerCase().includes(filter.toLowerCase()) ||
-          invoice.customerEmail?.toLowerCase().includes(filter.toLowerCase()),
-      );
-    }
-
-    return {
-      invoices: filteredInvoices as any[],
-      total: total,
-    };
+    return { invoices, total: Number(totalResult[0].count) };
   } catch (error) {
     console.error("Error fetching invoices:", error);
 
@@ -2096,4 +2115,90 @@ export async function updateClassTypesVoucherEligibility(
     console.error("Error updating class types voucher eligibility:", error);
     throw new Error("Nepodařilo se aktualizovat nastavení voucherů");
   }
+}
+
+export async function sendStripePayoutReport(
+  body: string,
+  signature: string | null,
+): Promise<"ignored" | "already_sent" | "sent"> {
+  if (
+    !verifyStripeSignature(body, signature, process.env.STRIPE_WEBHOOK_SECRET)
+  ) {
+    throw new Error("Invalid Stripe signature");
+  }
+  const event = JSON.parse(body);
+  const id = event.data?.object?.id;
+
+  if (
+    !["payout.paid", "payout.reconciliation_completed"].includes(event.type) ||
+    event.livemode !== true ||
+    event.account ||
+    typeof id !== "string" ||
+    !/^po_[A-Za-z0-9]+$/.test(id)
+  ) {
+    return "ignored";
+  }
+
+  const payout = await getStripePayout(id);
+
+  if (
+    payout.id !== id ||
+    !payout.livemode ||
+    !payout.automatic ||
+    payout.status !== "paid" ||
+    payout.reconciliation_status !== "completed"
+  ) {
+    return "ignored";
+  }
+
+  const sent = await db.query.stripePayoutReportsTable.findFirst({
+    where: eq(stripePayoutReportsTable.payoutId, id),
+  });
+
+  if (sent) return "already_sent";
+  const items = await getPayoutTransactions(payout);
+  const ids = Array.from(
+    new Set(
+      items
+        .map(paymentIdForTransaction)
+        .filter((value): value is string => !!value),
+    ),
+  );
+  const matches = await db
+    .select({
+      paymentId: reservationsTable.paymentOperationId,
+      invoiceNumber: invoicesTable.invoiceNumber,
+    })
+    .from(reservationsTable)
+    .innerJoin(
+      invoicesTable,
+      eq(invoicesTable.reservationId, reservationsTable.id),
+    )
+    .where(inArray(reservationsTable.paymentOperationId, ids));
+  const invoices = new Map<string, number>();
+
+  for (const match of matches) {
+    if (!match.paymentId) continue;
+    if (invoices.has(match.paymentId))
+      throw new Error("Ambiguous invoice for Stripe payment");
+    invoices.set(match.paymentId, match.invoiceNumber);
+  }
+
+  return db.transaction(async (tx) => {
+    const claimed = await tx
+      .insert(stripePayoutReportsTable)
+      .values({ payoutId: id, emailId: "" })
+      .onConflictDoNothing()
+      .returning();
+
+    if (!claimed.length) return "already_sent" as const;
+    const emailId = await emailPayoutReport(payout, items, invoices);
+
+    await tx
+      .update(stripePayoutReportsTable)
+      .set({ emailId })
+      .where(eq(stripePayoutReportsTable.payoutId, id));
+
+    return "sent" as const;
+  });
 }

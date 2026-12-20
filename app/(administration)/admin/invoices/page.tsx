@@ -27,6 +27,7 @@ import { Icon } from "@iconify/react";
 import dynamic from "next/dynamic";
 
 import { getInvoices, updateInvoiceStatus } from "@/db/actions";
+import { stripePaymentId } from "@/lib/utils/stripe-payment-id";
 import { formatCzk } from "@/lib/utils/money";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
@@ -59,6 +60,7 @@ interface Invoice {
       time: string;
     };
     paymentMethod: string;
+    paymentOperationId?: string | null;
   };
 }
 
@@ -203,12 +205,15 @@ export default function AdminInvoicesPage() {
           </Select>
           <Input
             className="w-80"
-            placeholder="Hledat podle čísla faktury, jména nebo e-mailu..."
+            placeholder="Číslo faktury, ID platby Stripe, jméno nebo e-mail"
             startContent={
               <Icon className="w-4 h-4" icon="solar:magnifer-linear" />
             }
             value={filter}
-            onChange={(e) => setFilter(e.target.value)}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setPage(1);
+            }}
           />
         </div>
       </div>
@@ -487,6 +492,16 @@ export default function AdminInvoicesPage() {
                               selectedInvoice.reservation.paymentMethod ||
                               "Nespecifikováno"}
                   </div>
+                  {stripePaymentId(
+                    selectedInvoice.reservation.paymentOperationId,
+                  ) && (
+                    <div className="break-all">
+                      <strong>ID platby Stripe</strong>{" "}
+                      <code>
+                        {selectedInvoice.reservation.paymentOperationId}
+                      </code>
+                    </div>
+                  )}
                 </div>
                 <div className="h-[70vh] w-full">
                   <PDFViewer invoiceId={selectedInvoice.id} />

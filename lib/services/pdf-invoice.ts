@@ -1,10 +1,12 @@
 import puppeteer from "puppeteer";
 
 import { Invoice } from "@/db/schema";
+import { stripePaymentId } from "@/lib/utils/stripe-payment-id";
 
 export interface InvoiceData {
   invoice: Invoice & {
     reservation: {
+      paymentOperationId?: string | null;
       class: {
         classType: { name: string };
         trainer: { name: string };
@@ -75,6 +77,7 @@ export class PDFInvoiceService {
     const { invoice, companyInfo } = invoiceData;
     const reservation = invoice.reservation;
     const classInfo = reservation.class;
+    const paymentId = stripePaymentId(reservation.paymentOperationId);
 
     const formatAmount = (amountInCents: number) => {
       return `${(amountInCents / 100).toFixed(2)} Kč`;
@@ -326,6 +329,7 @@ export class PDFInvoiceService {
             <strong>DUZP:</strong> ${invoice.duzp ? formatDate(invoice.duzp) : formatDate(classInfo.date)}<br>
             <strong>Způsob platby:</strong> 
             ${invoice.paymentMethod === "on_site" ? "Platba na místě" : invoice.paymentMethod === "credit_card" ? "Kreditní karta" : invoice.paymentMethod === "qr_payment" ? "QR platba" : invoice.paymentMethod === "customer_credit" ? "Kredit zákazníka" : invoice.paymentMethod || "Nespecifikováno"}
+            ${paymentId ? `<br><strong>ID platby Stripe:</strong> <span style="font-family: monospace; font-size: 13px;">${paymentId}</span>` : ""}
         </div>
         <!-- Items Table -->
         <table class="items-table">

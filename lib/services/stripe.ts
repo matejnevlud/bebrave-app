@@ -268,3 +268,61 @@ export function verifyStripeSignature(
     return given.length === expected.length && timingSafeEqual(given, expected);
   });
 }
+
+export interface StripePayout {
+  id: string;
+  livemode: boolean;
+  status: string;
+  reconciliation_status: string;
+  automatic: boolean;
+  amount: number;
+  currency: string;
+  arrival_date: number;
+  balance_transaction: string | null;
+}
+
+export interface StripeBalanceTransaction {
+  id: string;
+  type: string;
+  amount: number;
+  fee: number;
+  net: number;
+  currency: string;
+  created: number;
+  source: string | { id: string; payment_intent?: string | null } | null;
+}
+
+export async function getStripePayout(id: string): Promise<StripePayout> {
+  return stripeRequest<StripePayout>(`/payouts/${encodeURIComponent(id)}`);
+}
+
+export async function getPayoutTransactions(
+  payout: StripePayout,
+): Promise<StripeBalanceTransaction[]> {
+  const params = new URLSearchParams({
+    payout: payout.id,
+    limit: "100",
+    "expand[]": "data.source",
+  });
+  const items: StripeBalanceTransaction[] = [];
+
+  while (true) {
+    const page = await stripeRequest<{
+      data: StripeBalanceTransaction[];
+      has_more: boolean;
+    }>(`/balance_transactions?${params}`);
+
+    for (const item of page.data) {
+      if (item.id !== payout.balance_transaction) items.push(item);
+    }
+    if (!page.has_more) break;
+    const cursor = page.data[page.data.length - 1]?.id;
+
+    if (!cursor || cursor === params.get("starting_after")) {
+      throw new Error("Missing Stripe pagination cursor");
+    }
+    params.set("starting_after", cursor);
+  }
+
+  return items;
+}

@@ -1,7 +1,11 @@
 // Stripe webhook: paid, failed and expired Checkout Sessions of card reservations.
 import { NextRequest, NextResponse } from "next/server";
 
-import { confirmCardPayment, failCardPayment } from "@/db/actions";
+import {
+  confirmCardPayment,
+  failCardPayment,
+  sendStripePayoutReport,
+} from "@/db/actions";
 import { verifyStripeSignature } from "@/lib/services/stripe";
 
 interface StripeEvent {
@@ -56,6 +60,30 @@ export async function POST(request: NextRequest) {
     event = JSON.parse(rawBody) as StripeEvent;
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+
+  if (
+    event.type === "payout.paid" ||
+    event.type === "payout.reconciliation_completed"
+  ) {
+    try {
+      const outcome = await sendStripePayoutReport(
+        rawBody,
+        request.headers.get("stripe-signature"),
+      );
+
+      console.log("Stripe payout report", { event: event.id, outcome });
+
+      return NextResponse.json({ received: true, outcome });
+    } catch (error) {
+      console.error(
+        "Stripe payout report failed",
+        event.id,
+        error instanceof Error ? error.message : "unknown",
+      );
+
+      return NextResponse.json({ error: "Retry" }, { status: 500 });
+    }
   }
 
   const session = event.data?.object;

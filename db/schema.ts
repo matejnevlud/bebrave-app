@@ -261,3 +261,9 @@ export const invoicesRelations = relations(invoicesTable, ({ one }) => ({
     references: [reservationsTable.id],
   }),
 }));
+
+export const stripePayoutReportsTable = pgTable("stripe_payout_reports", {
+  payoutId: varchar({ length: 255 }).primaryKey(),
+  emailId: varchar({ length: 255 }).notNull(),
+  sentAt: timestamp().defaultNow().notNull(),
+});
