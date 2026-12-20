@@ -55,6 +55,7 @@ async function stripeRequest<T>(
     method: init.method ?? "GET",
     headers: {
       Authorization: `Bearer ${secretKey}`,
+      "Stripe-Version": "2026-11-18.endive",
       ...(init.params
         ? { "Content-Type": "application/x-www-form-urlencoded" }
         : {}),
@@ -111,7 +112,7 @@ export async function createCheckoutSession(
   const reservationId = String(input.reservationId);
   const params: StripeParams = {
     mode: "payment",
-    payment_method_types: ["card"],
+    allowed_payment_method_types: ["card"],
     expires_at: Math.floor(Date.now() / 1000) + 35 * 60,
     locale: "cs",
     // Stripe replaces {CHECKOUT_SESSION_ID}; the success page confirms the payment with it.
